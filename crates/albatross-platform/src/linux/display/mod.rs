@@ -75,12 +75,20 @@ pub fn find_mode_with_target_resolution<'a>(
 }
 
 /// Create the display backend selected by the runtime environment.
-pub fn create_backend() -> Result<Box<dyn DisplayBackend>, crate::PlatformError> {
+pub fn create_backend() -> Result<Box<dyn DisplayBackend + Send + Sync>, crate::PlatformError> {
     match detect_backend_kind() {
-        BackendKind::GnomeMutter => Ok(Box::new(gnome_mutter::GnomeMutterBackend)),
-        BackendKind::KdeKscreen => Ok(Box::new(kde_kscreen::KdeKscreenBackend)),
-        BackendKind::Wlroots => Ok(Box::new(wlroots::WlrootsBackend)),
-        BackendKind::X11Randr => Ok(Box::new(x11_randr::X11RandrBackend)),
+        BackendKind::GnomeMutter => {
+            Ok(Box::new(gnome_mutter::GnomeMutterBackend) as Box<dyn DisplayBackend + Send + Sync>)
+        }
+        BackendKind::KdeKscreen => {
+            Ok(Box::new(kde_kscreen::KdeKscreenBackend) as Box<dyn DisplayBackend + Send + Sync>)
+        }
+        BackendKind::Wlroots => {
+            Ok(Box::new(wlroots::WlrootsBackend) as Box<dyn DisplayBackend + Send + Sync>)
+        }
+        BackendKind::X11Randr => {
+            Ok(Box::new(x11_randr::X11RandrBackend) as Box<dyn DisplayBackend + Send + Sync>)
+        }
         BackendKind::Unsupported => Err(crate::PlatformError::Unsupported),
     }
 }

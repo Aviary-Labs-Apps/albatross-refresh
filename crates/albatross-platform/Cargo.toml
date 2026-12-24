@@ -20,6 +20,8 @@ windows-sys = { version = "0.52", features = [
     "Win32_System",
     "Win32_System_Power",
     "Win32_System_SystemServices",
+    "Win32_Security",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

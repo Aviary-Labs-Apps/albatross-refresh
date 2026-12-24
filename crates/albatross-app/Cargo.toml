@@ -8,3 +8,7 @@ albatross-core = { path = "../albatross-core" }
 albatross-platform = { path = "../albatross-platform" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+dark-light = "3"
+auto-launch = "0.6"
