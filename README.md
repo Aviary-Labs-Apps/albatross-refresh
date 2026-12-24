@@ -1,4 +1,12 @@
-# Albatross Refresh Control
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icons/albatross-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/icons/albatross-light.png">
+    <img alt="Albatross Refresh Control logo" src="assets/icons/albatross-dark.png" width="96">
+  </picture>
+  <h1>Albatross Refresh Control</h1>
+  <p>Event-driven laptop refresh rate switching for Windows 11 and Linux.</p>
+</div>
 
 **Albatross Refresh Control** (*Albatross*) is a lightweight, native, event-driven system tray utility for laptops with high refresh rate displays on **Windows 11** and **Linux**. Part of the **Aviary Labs** ecosystem.
 
