@@ -1,4 +1,6 @@
 mod cli;
+mod daemon;
+mod tray;
 
 use clap::Parser;
 

@@ -156,8 +156,8 @@ impl Cli {
     pub fn execute(&self) -> Result<()> {
         match &self.command {
             None => {
-                println!("daemon mode not yet implemented");
-                Ok(())
+                // No subcommand: start the daemon + tray.
+                crate::daemon::start().map_err(anyhow::Error::msg)
             }
             Some(Commands::Status) => self.status().map_err(anyhow::Error::msg),
             Some(Commands::ListModes) => self.list_modes().map_err(anyhow::Error::msg),
