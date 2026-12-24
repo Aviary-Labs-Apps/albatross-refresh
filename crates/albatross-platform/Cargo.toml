@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 albatross-core = { path = "../albatross-core" }
 thiserror = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32",
     "Win32_Foundation",
@@ -19,3 +21,10 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Power",
     "Win32_System_SystemServices",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+upower_dbus = "0.3"
+zbus = "3"
+x11rb = { version = "0.14", features = ["randr"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+futures = "0.3"
