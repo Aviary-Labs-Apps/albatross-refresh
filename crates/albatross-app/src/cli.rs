@@ -4,13 +4,16 @@
 //! * `status` — print the config path, power state placeholder, and
 //!   display rules.
 //! * `list-modes` — print detected displays and supported refresh rates
-//!   (wired to a mock backend until tasks 03/04 land real backends).
+//!   (uses the real platform display backend on Windows; falls back to
+//!   the mock backend elsewhere until task 04).
 //! * `apply --hz <u32> [--display <id>]` — validate the requested rate
-//!   against the mock backend and invoke the apply step.
+//!   against the backend and invoke the apply step.
 //! * no subcommand — prints a placeholder message.
 
 use albatross_core::config;
-use albatross_core::state::{DisplayInfo, DisplayMode, RefreshRateHz};
+#[cfg(not(target_os = "windows"))]
+use albatross_core::state::DisplayMode;
+use albatross_core::state::{DisplayInfo, RefreshRateHz};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
@@ -39,8 +42,9 @@ pub enum Commands {
     },
 }
 
-// --- Mock display backend (tasks 03/04 will replace this) ---
+// --- Mock display backend (non-Windows fallback until task 04) ---
 
+#[cfg(not(target_os = "windows"))]
 fn mode(hz: u32) -> DisplayMode {
     DisplayMode {
         width: 1920,
@@ -49,6 +53,7 @@ fn mode(hz: u32) -> DisplayMode {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn mock_display_infos() -> Vec<DisplayInfo> {
     vec![
         DisplayInfo {
@@ -68,6 +73,17 @@ fn mock_display_infos() -> Vec<DisplayInfo> {
     ]
 }
 
+#[cfg(not(target_os = "windows"))]
+fn mock_apply(display: &DisplayInfo, hz: u32) -> Result<(), String> {
+    if !is_supported(display, hz) {
+        return Err(format!(
+            "refresh rate {hz} Hz is not supported by display {}",
+            display.id
+        ));
+    }
+    Ok(())
+}
+
 fn find_display<'a>(displays: &'a [DisplayInfo], id: &str) -> Option<&'a DisplayInfo> {
     displays.iter().find(|display| display.id == id)
 }
@@ -85,6 +101,44 @@ fn is_supported(display: &DisplayInfo, hz: u32) -> bool {
         .supported_modes
         .iter()
         .any(|m| m.refresh_rate.0 == hz)
+}
+
+/// Collect the detected displays.
+///
+/// On Windows this uses the real platform `DisplayBackend`; on other
+/// platforms it falls back to the mock backend (task 04 adds Linux
+/// backends).
+fn collect_displays() -> Result<Vec<DisplayInfo>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use albatross_platform::windows::display_backend::DisplayBackendWindows;
+        use albatross_platform::DisplayBackend;
+        let backend = DisplayBackendWindows;
+        backend
+            .list_displays()
+            .map_err(|err| format!("display backend error: {err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(mock_display_infos())
+    }
+}
+
+/// Invoke the apply step on the real display backend when available.
+fn apply_refresh_rate(display: &DisplayInfo, hz: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use albatross_platform::windows::display_backend::DisplayBackendWindows;
+        use albatross_platform::DisplayBackend;
+        let backend = DisplayBackendWindows;
+        backend
+            .set_refresh_rate(&display.id, RefreshRateHz(hz))
+            .map_err(|err| format!("failed to set refresh rate: {err}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        mock_apply(display, hz)
+    }
 }
 
 // --- Status display formatting ---
@@ -139,7 +193,7 @@ impl Cli {
     }
 
     fn list_modes(&self) -> Result<(), String> {
-        for info in mock_display_infos() {
+        for info in collect_displays()? {
             let rates = supported_hz(&info)
                 .iter()
                 .map(|hz| hz.to_string())
@@ -154,7 +208,7 @@ impl Cli {
     }
 
     fn apply(&self, hz: u32, display: Option<&str>) -> Result<(), String> {
-        let displays = mock_display_infos();
+        let displays = collect_displays()?;
         let target_id = match display {
             Some(id) => id.to_string(),
             None => match displays.first() {
@@ -164,23 +218,19 @@ impl Cli {
         };
         let target = find_display(&displays, &target_id)
             .ok_or_else(|| format!("unknown display: {target_id}"))?;
-        // Validate against the (mock) backend and invoke the apply step.
-        mock_apply(target, hz)?;
+        // Safe mode: never apply a rate that the display did not report
+        // as supported.
+        if !is_supported(target, hz) {
+            return Err(format!(
+                "refresh rate {hz} Hz is not supported by display {}",
+                target.id
+            ));
+        }
+        // Invoke the apply step on the real backend when available.
+        apply_refresh_rate(target, hz)?;
         println!("applied {} Hz to display {}", hz, target.id);
         Ok(())
     }
-}
-
-/// Mock backend apply: validates that the requested rate is supported
-/// by the target display.
-fn mock_apply(display: &DisplayInfo, hz: u32) -> Result<(), String> {
-    if !is_supported(display, hz) {
-        return Err(format!(
-            "refresh rate {hz} Hz is not supported by display {}",
-            display.id
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -213,6 +263,7 @@ mod tests {
         assert!(Cli::try_parse_from(["albatross", "apply"]).is_err());
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn mock_displays_have_expected_ids() {
         let displays = mock_display_infos();
@@ -220,6 +271,7 @@ mod tests {
         assert_eq!(ids, vec!["display-0", "display-1"]);
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn is_supported_checks_display_rates() {
         let displays = mock_display_infos();
@@ -228,6 +280,7 @@ mod tests {
         assert!(!is_supported(target, 30));
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn mock_apply_accepts_supported_hz_and_rejects_unsupported() {
         let displays = mock_display_infos();
