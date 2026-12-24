@@ -4,6 +4,15 @@ This document defines the visual design system, color palette, typography, and c
 
 ---
 
+## Brand Icon Assets
+
+| File | Background Surface | Where Used |
+|---|---|---|
+| `assets/icons/albatross-dark.png` | Dark (`#0F1417`, `#161D22`, dark OS panels) | Dark mode UI header (default), dark OS tray |
+| `assets/icons/albatross-light.png` | Light (`#F6F8F9`, `#FFFFFF`, light OS panels) | Light mode UI header, light OS tray |
+
+Do not invent, redraw, or replace these files with inline SVG paths or emoji. Always preserve aspect ratio.
+
 ## 1. Visual Direction
 
 * **Palette Family:** Muted slate-teal accent on neutral cool-graphite surfaces. Designed to sit cleanly beside the rest of the **Aviary Labs** ecosystem (distinct from the org's blue-purple, Magpie's warm tones, and Tandem's lime green).
