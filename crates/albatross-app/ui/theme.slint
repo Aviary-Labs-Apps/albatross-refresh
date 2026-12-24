@@ -1,0 +1,17 @@
+// Theme tokens for the Albatross settings window (task 06).
+// Dark is the default; Light is the alternate.
+
+export global Theme {
+    in-out property <bool> is_dark: true;
+    out property <color> bg_canvas: is_dark ? #0F1417 : #F6F8F9;
+    out property <color> bg_surface: is_dark ? #161D22 : #FFFFFF;
+    out property <color> bg_elevated: is_dark ? #1F2830 : #EDF1F4;
+    out property <color> border_subtle: is_dark ? #2A353E : #D5DDE3;
+    out property <color> text_primary: is_dark ? #E6EDF2 : #161E24;
+    out property <color> text_secondary: is_dark ? #94A5B2 : #52626E;
+    out property <color> accent_primary: is_dark ? #4DB6AC : #0E7C73;
+    out property <color> accent_hover: is_dark ? #64C7BE : #0B665F;
+    out property <color> on_accent: is_dark ? #0B1413 : #FFFFFF;
+    out property <color> status_eco: is_dark ? #7E9EB3 : #45687F;
+    out property <color> status_threshold: is_dark ? #D4A359 : #9E6E1E;
+}

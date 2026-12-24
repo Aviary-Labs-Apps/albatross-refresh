@@ -84,6 +84,8 @@ pub struct Daemon {
     active_display_id: Option<String>,
     displays: Vec<DisplayInfo>,
     state: Arc<Mutex<RuntimeState>>,
+    open_rx: Option<std::sync::mpsc::Receiver<TrayAction>>,
+    settings_ui: crate::ui::SettingsWindowHandle,
 }
 
 impl Daemon {
@@ -105,11 +107,17 @@ impl Daemon {
             active_display_id,
             displays,
             state,
+            open_rx: None,
+            settings_ui: crate::ui::SettingsWindowHandle::new(),
         })
     }
 
     /// Run the daemon loop until a quit is requested or the power
     /// event channel closes.
+    pub fn set_open_rx(&mut self, rx: std::sync::mpsc::Receiver<TrayAction>) {
+        self.open_rx = Some(rx);
+    }
+
     pub fn run(mut self) {
         // Reconcile the current power state immediately.
         if let Ok(power) = self.power_monitor.current_state() {
@@ -122,6 +130,15 @@ impl Daemon {
             drop(handle);
         }
         loop {
+            // Drain the open-settings action channel (task 06).
+            if let Some(rx) = self.open_rx.take() {
+                while let Ok(TrayAction::OpenSettings) = rx.try_recv() {
+                    let data = self.build_settings_data();
+                    if let Err(err) = self.settings_ui.open(data) {
+                        eprintln!("albatross: failed to open settings window: {err}");
+                    }
+                }
+            }
             // Apply any transition whose debounce window has elapsed.
             let now = Instant::now();
             while let Some(power) = self.pipeline.take_settled(now) {
@@ -148,6 +165,40 @@ impl Daemon {
         }
         // Restore on exit if configured.
         self.restore();
+    }
+
+    /// Build the settings-window data from the current config,
+    /// displays and runtime state.
+    fn build_settings_data(&self) -> crate::ui::SettingsData {
+        let status_line = lock_state(&self.state).status_line.clone();
+        let rule = self.rule_for_active();
+        let display = self.active_display();
+        let (hz_options_ac, hz_options_dc) = match display {
+            Some(d) => {
+                let rates: Vec<String> = supported_hz(d).iter().map(|r| r.0.to_string()).collect();
+                (rates.clone(), rates)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let ac_selected = match rule.ac_target_hz {
+            Some(hz) => hz.0.to_string(),
+            None => "60".to_string(),
+        };
+        let dc_selected = match rule.dc_target_hz {
+            Some(hz) => hz.0.to_string(),
+            None => "60".to_string(),
+        };
+        crate::ui::SettingsData {
+            threshold_enabled: rule.threshold_enabled,
+            auto_launch: self.config.launch_at_login,
+            restore_on_exit: self.config.restore_on_exit,
+            status_line,
+            display_names: self.displays.iter().map(|d| d.id.clone()).collect(),
+            hz_options_ac,
+            hz_options_dc,
+            ac_selected,
+            dc_selected,
+        }
     }
 
     /// Restore the configured AC target (or the max available) on
@@ -349,7 +400,7 @@ pub fn start() -> Result<(), String> {
 
     // Create the daemon (loads config, creates backends, lists
     // displays).
-    let daemon = Daemon::new(&config_path, state.clone())
+    let mut daemon = Daemon::new(&config_path, state.clone())
         .map_err(|err| format!("failed to create daemon: {err}"))?;
     let displays = daemon.displays().to_vec();
     let displays_for_tray = displays.clone();
@@ -393,11 +444,9 @@ pub fn start() -> Result<(), String> {
         crate::tray::run(state_for_tray, displays_for_tray, apply_rate, open_tx)
     });
 
-    // Daemon loop (blocks until quit).
+    // Hand the open-settings channel to the daemon loop, then run.
+    daemon.set_open_rx(open_rx);
     daemon.run();
-
-    // The open-settings event hook: drain any pending action.
-    let _ = open_rx.try_recv();
 
     // Unregister auto-launch if it was enabled.
     if config.launch_at_login {

@@ -1,0 +1,60 @@
+// Reusable components for the Albatross settings window (task 06).
+
+import { Theme } from "./theme.slint";
+import { Switch, ComboBox } from "std-widgets.slint";
+
+// Card: a rounded surface with a subtle border (radius 10px).
+export component Card {
+    Rectangle {
+        background: Theme.bg_surface;
+        border-width: 1px;
+        border-color: Theme.border_subtle;
+    }
+}
+
+// ToggleSwitch: wraps the standard Switch; `checked` mirrors the host value.
+export component ToggleSwitch {
+    in-out property <bool> checked: false;
+    in property <string> label: "";
+    Switch {
+        checked <=> root.checked;
+        text: root.label;
+    }
+}
+
+// StatusBadge: a pill with the given text and background.
+export component StatusBadge {
+    in property <color> background: Theme.accent_primary;
+    in property <string> text: "";
+    HorizontalLayout {
+        Rectangle {
+            background: root.background;
+        }
+        Text {
+            text: root.text;
+        }
+    }
+}
+
+// HzSelect: a ComboBox whose model is a list of rate strings.
+export component HzSelect {
+    in property <[string]> model: [];
+    in-out property <string> current-value: "";
+    ComboBox {
+        model: root.model;
+        current-value: root.current-value;
+    }
+}
+
+// SettingRow: a labeled row (label on the left, control on the right).
+export component SettingRow {
+    in property <string> label: "";
+    HorizontalLayout {
+        label-text := Text {
+            text: root.label;
+            font-size: 14px;
+            font-weight: 500;
+            color: Theme.text_primary;
+        }
+    }
+}

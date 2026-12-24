@@ -1,0 +1,160 @@
+// Main settings window (task 06).
+
+import { Theme } from "./theme.slint";
+import { ToggleSwitch, StatusBadge, HzSelect } from "./components.slint";
+import { ComboBox, Slider } from "std-widgets.slint";
+
+// Inputs bound from Rust (task 06 data wiring).
+export component SettingsWindow inherits Window {
+    width: 460px;
+    height: 580px;
+    title: "Albatross";
+    icon: @image-url("../../../assets/icons/albatross-dark.png");
+
+    // Inputs (set from Rust).
+    in property <bool> threshold-enabled: false;
+    in property <bool> auto-launch: false;
+    in property <bool> restore-on-exit: false;
+    in property <string> status-line: "165 Hz · AC";
+    in property <[string]> display-names: ["laptop"];
+    in property <[string]> hz-options-ac: ["60", "90", "144"];
+    in property <[string]> hz-options-dc: ["60"];
+    in property <string> ac-selected: "144";
+    in property <string> dc-selected: "60";
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+
+        // Header bar.
+        header := HorizontalLayout {
+            logo := Image {
+                source: @image-url("../../../assets/icons/albatross-dark.png");
+                image-fit: contain;
+                width: 24px;
+                height: 24px;
+            }
+            wordmark := Text {
+                text: "Albatross";
+                font-family: "Fraunces";
+                font-size: 22px;
+                font-weight: 600;
+                color: Theme.text_primary;
+            }
+            subtitle := Text {
+                text: "Refresh Control";
+                font-family: "Segoe UI Variable";
+                font-size: 12px;
+                color: Theme.text_secondary;
+            }
+            status := StatusBadge {
+                text: root.status-line;
+                background: Theme.accent_primary;
+            }
+        }
+
+        // Card 1: Refresh Rate Rules.
+        card1 := VerticalLayout {
+            padding: 16px;
+            spacing: 16px;
+            display-row := HorizontalLayout {
+                ComboBox {
+                    model: root.display-names;
+                }
+                enable-toggle := ToggleSwitch {
+                    checked: false;
+                    label: "Enable display";
+                }
+            }
+            ac-label := Text {
+                text: "Plugged In (AC)";
+                font-size: 14px;
+                font-weight: 500;
+                color: Theme.text_primary;
+            }
+            ac-select := HzSelect {
+                model: root.hz-options-ac;
+                current-value: root.ac-selected;
+            }
+            dc-label := Text {
+                text: "On Battery (DC)";
+                font-size: 14px;
+                font-weight: 500;
+                color: Theme.text_primary;
+            }
+            dc-select := HzSelect {
+                model: root.hz-options-dc;
+                current-value: root.dc-selected;
+            }
+        }
+
+        // Card 2: Battery Threshold.
+        card2 := VerticalLayout {
+            padding: 16px;
+            spacing: 16px;
+            threshold-toggle := ToggleSwitch {
+                checked: root.threshold-enabled;
+                label: "Only lower on battery below threshold";
+            }
+            if root.threshold-enabled : threshold-row := HorizontalLayout {
+                threshold-label := Text {
+                    text: "Threshold";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                }
+                threshold-badge := Text {
+                    text: "80%";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                }
+                threshold-slider := Slider {
+                    minimum: 10;
+                    maximum: 95;
+                    step: 5;
+                    value: 80;
+                }
+                threshold-helper := Text {
+                    text: "Switches back to high Hz at +2% to prevent flicker.";
+                    font-size: 12px;
+                    color: Theme.text_secondary;
+                }
+            }
+        }
+
+        // Card 3: General.
+        card3 := VerticalLayout {
+            padding: 16px;
+            spacing: 16px;
+            login-toggle := ToggleSwitch {
+                checked: root.auto-launch;
+                label: "Start at OS login";
+            }
+            restore-toggle := ToggleSwitch {
+                checked: root.restore-on-exit;
+                label: "Restore high Hz on quit";
+            }
+            appearance := HorizontalLayout {
+                dark-opt := Text {
+                    text: "Dark";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                }
+                light-opt := Text {
+                    text: "Light";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                }
+                system-opt := Text {
+                    text: "System";
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: Theme.text_primary;
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,9 @@
 mod cli;
 mod daemon;
 mod tray;
+mod ui;
+
+slint::include_modules!();
 
 use clap::Parser;
 
