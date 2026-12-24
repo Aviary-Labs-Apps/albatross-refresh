@@ -4,3 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+albatross-core = { path = "../albatross-core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
