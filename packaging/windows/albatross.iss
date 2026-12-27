@@ -12,11 +12,13 @@
 AppName=Albatross
 AppVersion={#AppVersion}
 AppPublisher=Aviary Labs
-DefaultDirName={userappdata}\Albatross
+DefaultDirName={autopf}\Albatross
+UsePreviousAppDir=no
 OutputBaseFilename=albatross-setup
 SetupIconFile=..\..\assets\packaging\albatross.ico
 LicenseFile=..\..\LICENSE
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
 
 [Files]
@@ -24,5 +26,9 @@ Source: "..\..\target\release\albatross-app.exe"; DestDir: "{app}"; Flags: ignor
 Source: "..\..\assets\packaging\albatross.ico"; DestDir: "{app}"
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
 [Icons]
-Name: "{userappdata}\Albatross\Albatross"; Filename: "{app}\albatross-app.exe"
+Name: "{autoprograms}\Albatross"; Filename: "{app}\albatross-app.exe"
+Name: "{autodesktop}\Albatross"; Filename: "{app}\albatross-app.exe"; Tasks: desktopicon

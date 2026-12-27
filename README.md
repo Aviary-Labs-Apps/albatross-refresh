@@ -101,8 +101,11 @@ To build the installer yourself:
 3. Compile the installer:
    `"C:\Program Files\Inno Setup 7\ISCC.exe" packaging\windows\albatross.iss`
 
-The installer performs a per-user install (`DefaultDirName=
-{userappdata}\Albatross`) without admin / UAC prompts.
+The installer defaults to `C:\Program Files\Albatross` and shows a
+directory-selection page so you can choose another folder. Installing
+in Program Files requires administrator approval. A Start Menu shortcut
+is created by default; creating a desktop shortcut is optional in the
+installer.
 
 ### Linux
 
