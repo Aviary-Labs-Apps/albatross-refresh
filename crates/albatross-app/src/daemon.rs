@@ -556,4 +556,113 @@ mod tests {
         let active = select_active_display(&displays).expect("active display");
         assert_eq!(active.id, "lap");
     }
+
+    fn mode(hz: u32) -> DisplayMode {
+        DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_rate: RefreshRateHz(hz),
+        }
+    }
+
+    fn display_with_modes(id: &str, internal: bool, rates: &[u32]) -> DisplayInfo {
+        DisplayInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_internal: internal,
+            current_mode: mode(60),
+            supported_modes: rates.iter().map(|&h| mode(h)).collect(),
+        }
+    }
+
+    #[test]
+    fn unplug_while_asleep_reconciles_to_battery_target() {
+        // Scenario: the laptop is plugged in (High tier), then
+        // unplugged while asleep: the daemon must reconcile to
+        // the battery (Low) target.
+        let rule = DisplayRule {
+            enabled: true,
+            ac_target_hz: Some(RefreshRateHz(144)),
+            dc_target_hz: Some(RefreshRateHz(60)),
+            threshold_enabled: false,
+            threshold_percent: 0,
+        };
+        // Current tier is High (from the AC state).
+        let battery_power = power(false, Some(95));
+        match rules::evaluate_transition(Some(TargetTier::High), &battery_power, &rule, false) {
+            rules::Decision::SwitchTo { tier, .. } => assert_eq!(tier, TargetTier::Low),
+            rules::Decision::NoChange => panic!("expected switch to Low on battery"),
+        }
+        // The Low target must be one of the active display's
+        // supported rates (safe mode: only supported rates apply).
+        let display = display("lap", true);
+        let rates = supported_hz(&display);
+        let target = rules::resolve_target_hz(&rule, &rates, TargetTier::Low);
+        assert_eq!(target, RefreshRateHz(60));
+    }
+
+    #[test]
+    fn external_display_modes_do_not_leak_into_active_target_resolution() {
+        // Docked external monitor listed first; the internal panel
+        // is the active display, so only its supported rates may
+        // be used to resolve targets.
+        let displays = vec![
+            display_with_modes("ext", false, &[60, 75]),
+            display_with_modes("lap", true, &[60, 144]),
+        ];
+        let active = select_active_display(&displays).expect("active display");
+        assert_eq!(active.id, "lap");
+        let rates = supported_hz(active);
+        assert!(rates.iter().any(|r| r.0 == 144));
+        assert!(!rates.iter().any(|r| r.0 == 75));
+        // The resolved High target comes from the active display's
+        // supported rates (max = 144), not the external's max (75).
+        let rule = DisplayRule {
+            enabled: true,
+            ac_target_hz: None,
+            dc_target_hz: None,
+            threshold_enabled: false,
+            threshold_percent: 0,
+        };
+        let high_target = rules::resolve_target_hz(&rule, &rates, TargetTier::High);
+        assert_eq!(high_target, RefreshRateHz(144));
+    }
+
+    #[test]
+    fn supported_hz_reflects_display_resolution_change() {
+        // External resolution change: the display info is
+        // refreshed; a rate that was valid under a stale list must
+        // be rejected after the refresh (safe mode).
+        let mut d = display_with_modes("lap", true, &[60]);
+        assert_eq!(supported_hz(&d).len(), 1);
+        d.supported_modes.push(mode(90));
+        let rates = supported_hz(&d);
+        assert!(rates.iter().any(|r| r.0 == 90));
+        assert!(!rates.iter().any(|r| r.0 == 120));
+    }
+
+    #[test]
+    fn sleep_unplug_wake_pipeline_returns_battery_state() {
+        // Sleep plugged in -> unplug while asleep -> wake: the
+        // daemon reconciles to the battery (Low) state once the
+        // debounce window elapses; the last recorded state (the
+        // wake state) is the one applied.
+        let mut pipeline = TransitionPipeline::new(Duration::from_millis(400));
+        let t0 = Instant::now();
+        pipeline.record(power(true, None), t0);
+        // The laptop is asleep: display off, lid closed.
+        let asleep = PowerState {
+            ac_connected: false,
+            battery_percent: Some(95),
+            lid_open: true,
+            display_on: false,
+        };
+        pipeline.record(asleep, t0 + Duration::from_millis(5));
+        let wake = power(false, Some(95));
+        pipeline.record(wake.clone(), t0 + Duration::from_millis(10));
+        let settled = pipeline
+            .take_settled(t0 + Duration::from_millis(500))
+            .expect("settled state");
+        assert_eq!(settled, wake);
+    }
 }

@@ -56,11 +56,80 @@ albatross-refresh/
 │   ├── 05-tray-and-lifecycle.md
 │   ├── 06-settings-ui-slint.md
 │   └── 07-packaging-and-polish.md
+├── packaging/
 └── crates/
     ├── albatross-core/
     ├── albatross-platform/
     └── albatross-app/
 ```
+
+---
+
+## Build Commands
+
+All commands are run from the repository root.
+
+```bash
+cargo build --release                 # release build (acceptance criterion)
+cargo test                         # unit tests across the workspace
+cargo fmt --check                   # formatting gate
+cargo clippy --all-targets -- -D warnings   # lint gate
+```
+
+Regenerate the packaging icons (pure standard-library Python, no
+third-party packages required):
+
+```bash
+python3 packaging/generate_icons.py
+```
+
+## Install
+
+### Windows (Inno Setup)
+
+1. Build the release binary: `cargo build --release`.
+2. Embed the packaging icon into the `.exe` (the `.ico` cannot
+   auto-switch light/dark, so the high-contrast variant was chosen
+   for mixed wallpapers):
+   `rcedit target\release\albatross-app.exe --set-icon=assets\packaging\albatross.ico`
+3. Compile the installer:
+   `"C:\Program Files\Inno Setup 7\ISCC.exe" packaging\windows\albatross.iss`
+
+The installer performs a per-user install (`DefaultDirName=
+{userappdata}\Albatross`) without admin / UAC prompts.
+
+### Linux
+
+Packaging definitions and notes: `packaging/linux/albatross.desktop`
+and `packaging/linux/packaging-notes.md` (covers `.deb`, `.rpm`,
+and AUR `PKGBUILD`; Flatpak is intentionally not offered).
+
+Manual install:
+
+```bash
+for d in 16x16 32x32 48x48 64x64 128x128 256x256 512x512; do
+  mkdir -p ~/.local/share/icons/hicolor/$d/apps
+  cp assets/packaging/icons/hicolor/$d/apps/albatross.png ~/.local/share/icons/hicolor/$d/apps/
+done
+cp packaging/linux/albatross.desktop ~/.local/share/applications/
+update-desktop-database ~/.local/share/icons/hicolor
+```
+
+## Idle Resource Usage
+
+With the settings window closed, the daemon is event-driven: it
+subscribes to OS power/D-Bus signals and has no polling loops. The
+settings window is created only when requested and dropped on close.
+
+To capture measurements on a Windows 11 machine, run (from the
+repository root):
+
+```powershell
+pwsh -File packaging/measure_idle.ps1
+```
+
+Design targets: idle CPU near 0.0% and a RAM footprint in the
+single-digit MB range.
 
 ---
 

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Albatross
+Comment=Event-driven laptop refresh rate switching
+Exec=albatross
+Icon=albatross
+Terminal=false
+Categories=System;Utility;
