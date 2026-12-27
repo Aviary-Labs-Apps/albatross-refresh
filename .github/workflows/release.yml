@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Build release executable
+        run: cargo build --release --locked -p albatross-app
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          & $iscc "/DAppVersion=$version" 'packaging\windows\albatross.iss'
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$env:GITHUB_REF_NAME" "packaging/windows/Output/albatross-setup.exe" --title "$env:GITHUB_REF_NAME" --generate-notes

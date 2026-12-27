@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/icons/albatross-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/icons/albatross-light.png">
-    <img alt="Albatross Refresh Control logo" src="assets/icons/albatross-dark.png" width="96">
+    <img alt="Albatross Refresh Control logo" src="assets/icons/albatross-dark.png" width="160">
   </picture>
   <h1>Albatross Refresh Control</h1>
   <p>Event-driven laptop refresh rate switching for Windows 11 and Linux.</p>
@@ -87,6 +87,12 @@ python3 packaging/generate_icons.py
 
 ### Windows (Inno Setup)
 
+For a ready-to-install Windows build, download `albatross-setup.exe`
+from the project's [GitHub Releases](https://github.com/Aviary-Labs-Apps/albatross-refresh/releases).
+Tagged releases build and attach the installer automatically.
+
+To build the installer yourself:
+
 1. Build the release binary: `cargo build --release`.
 2. Embed the packaging icon into the `.exe` (the `.ico` cannot
    auto-switch light/dark, so the high-contrast variant was chosen
@@ -130,6 +136,12 @@ pwsh -File packaging/measure_idle.ps1
 
 Design targets: idle CPU near 0.0% and a RAM footprint in the
 single-digit MB range.
+
+---
+
+## License
+
+Albatross is licensed under the MIT License. See [LICENSE](LICENSE).
 
 ---
 
