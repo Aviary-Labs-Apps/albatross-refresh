@@ -8,12 +8,11 @@
 //! `dmDisplayFrequency` (and `dmFields |= DM_DISPLAYFREQUENCY`),
 //! tests with `CDS_TEST`, then applies with `ChangeDisplaySettingsExW`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::{DisplayBackend, PlatformError};
 use albatross_core::state::{DisplayInfo, DisplayMode, RefreshRateHz};
 
-use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -27,7 +26,8 @@ use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_TEST, DEVMODEW,
     DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISP_CHANGE, DISP_CHANGE_BADMODE,
-    DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
+    DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_DISPLAYORIENTATION,
+    ENUM_CURRENT_SETTINGS,
 };
 
 pub struct DisplayBackendWindows;
@@ -43,15 +43,16 @@ impl DisplayBackend for DisplayBackendWindows {
             let monitor_name = query_monitor_device_string(&id);
             let targets = target_names.get(&id).map(Vec::as_slice).unwrap_or(&[]);
             let name = resolve_display_name(&id, targets, &monitor_name, &adapter_name);
+            let is_internal = targets.iter().any(|t| t.is_internal);
             let devmode = current_devmode(&id)?;
+            let current_mode = mode_from_devmode(&devmode);
+            let supported_modes = enumerate_display_modes(&id, &devmode);
             let display = DisplayInfo {
                 id,
                 name,
-                // Built-in laptop panel targeting flag is intentionally
-                // unchanged here until internal panel selection is wired.
-                is_internal: false,
-                current_mode: mode_from_devmode(&devmode),
-                supported_modes: vec![mode_from_devmode(&devmode)],
+                is_internal,
+                current_mode,
+                supported_modes,
             };
             infos.push(display);
         }
@@ -66,22 +67,24 @@ impl DisplayBackend for DisplayBackendWindows {
         new_mode.dmDisplayFrequency = hz.0;
         new_mode.dmFields |= DM_DISPLAYFREQUENCY;
 
-        let name_ptr = wide_ptr(display_id);
+        let name_wide = to_wide_null(display_id);
 
         // Test the new mode with CDS_TEST.
-        // SAFETY: `new_mode` is a valid, owned DEVMODEW value; the
-        // pointer arguments are valid for the duration of the call.
-        let test_result =
-            unsafe { ChangeDisplaySettingsExW(name_ptr, &new_mode, 0, CDS_TEST, std::ptr::null()) };
+        // SAFETY: `name_wide` is null-terminated and lives across the call;
+        // `new_mode` is a valid, owned DEVMODEW value.
+        let test_result = unsafe {
+            ChangeDisplaySettingsExW(name_wide.as_ptr(), &new_mode, 0, CDS_TEST, std::ptr::null())
+        };
         if test_result != DISP_CHANGE_SUCCESSFUL {
             return Err(disp_change_error(test_result));
         }
 
         // Apply the new mode.
-        // SAFETY: same as the test call; `new_mode` outlives it and
-        // the other pointer arguments are null.
-        let apply_result =
-            unsafe { ChangeDisplaySettingsExW(name_ptr, &new_mode, 0, 0, std::ptr::null()) };
+        // SAFETY: same as the test call; `name_wide` and `new_mode` outlive it
+        // and the other pointer arguments are null.
+        let apply_result = unsafe {
+            ChangeDisplaySettingsExW(name_wide.as_ptr(), &new_mode, 0, 0, std::ptr::null())
+        };
         if apply_result != DISP_CHANGE_SUCCESSFUL {
             return Err(disp_change_error(apply_result));
         }
@@ -295,10 +298,7 @@ fn query_display_config_targets() -> HashMap<String, Vec<TargetNameInfo>> {
 
 /// Query the monitor `DeviceString` for a GDI display device (e.g. `\\.\DISPLAY1`).
 fn query_monitor_device_string(device_name: &str) -> String {
-    let wide_name: Vec<u16> = device_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide_name = to_wide_null(device_name);
     let mut monitor = init_display_device();
     // SAFETY: `wide_name` is null-terminated and lives across the call, and
     // `monitor` is initialized with the correct `cb` size.
@@ -331,17 +331,82 @@ fn enumerate_display_devices() -> Result<Vec<DISPLAY_DEVICEW>, PlatformError> {
 
 /// Get the current display settings (DEVMODEW) for a device.
 fn current_devmode(device_name: &str) -> Result<DEVMODEW, PlatformError> {
-    let name_ptr = wide_ptr(device_name);
+    let name_wide = to_wide_null(device_name);
     let mut mode = init_devmode();
-    // SAFETY: `mode` is initialized with the correct `dmSize` and
-    // remains valid for the duration of the call.
-    let ok = unsafe { EnumDisplaySettingsW(name_ptr, ENUM_CURRENT_SETTINGS, &mut mode) };
+    // SAFETY: `name_wide` is null-terminated and lives across the call;
+    // `mode` is initialized with the correct `dmSize` and remains valid.
+    let ok = unsafe { EnumDisplaySettingsW(name_wide.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) };
     if ok == 0 {
         return Err(PlatformError::Win32(format!(
             "EnumDisplaySettingsW failed for device {device_name}"
         )));
     }
     Ok(mode)
+}
+
+fn devmode_orientation(mode: &DEVMODEW) -> Option<u32> {
+    if (mode.dmFields & DM_DISPLAYORIENTATION) != 0 {
+        // SAFETY: `DM_DISPLAYORIENTATION` is set in `dmFields`, so the
+        // display-position/orientation arm (`Anonymous1.Anonymous2`) is valid.
+        Some(unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation })
+    } else {
+        None
+    }
+}
+
+/// Filter `candidates` to unique refresh rates matching the active resolution,
+/// bit depth, and orientation, sorted ascending. Falls back to `active` if none match.
+fn supported_modes_matching_active(active: &DEVMODEW, candidates: &[DEVMODEW]) -> Vec<DisplayMode> {
+    let active_orient = devmode_orientation(active);
+    let mut rates: BTreeSet<u32> = BTreeSet::new();
+    for candidate in candidates {
+        if candidate.dmPelsWidth != active.dmPelsWidth
+            || candidate.dmPelsHeight != active.dmPelsHeight
+            || candidate.dmBitsPerPel != active.dmBitsPerPel
+            || candidate.dmDisplayFrequency <= 1
+        {
+            continue;
+        }
+        if let (Some(a), Some(b)) = (active_orient, devmode_orientation(candidate)) {
+            if a != b {
+                continue;
+            }
+        }
+        rates.insert(candidate.dmDisplayFrequency);
+    }
+
+    if rates.is_empty() {
+        return vec![mode_from_devmode(active)];
+    }
+
+    rates
+        .into_iter()
+        .map(|hz| DisplayMode {
+            width: active.dmPelsWidth,
+            height: active.dmPelsHeight,
+            refresh_rate: RefreshRateHz(hz),
+        })
+        .collect()
+}
+
+/// Enumerate all refresh rates supported at the display's active resolution,
+/// bit depth, and orientation.
+fn enumerate_display_modes(device_name: &str, active: &DEVMODEW) -> Vec<DisplayMode> {
+    let name_wide = to_wide_null(device_name);
+    let mut candidates = Vec::new();
+    let mut mode_num: u32 = 0;
+    loop {
+        let mut mode = init_devmode();
+        // SAFETY: `name_wide` is null-terminated and lives across the call;
+        // `mode` is initialized with the correct `dmSize` and remains valid.
+        let ok = unsafe { EnumDisplaySettingsW(name_wide.as_ptr(), mode_num, &mut mode) };
+        if ok == 0 {
+            break;
+        }
+        candidates.push(mode);
+        mode_num += 1;
+    }
+    supported_modes_matching_active(active, &candidates)
 }
 
 /// Convert a DEVMODEW to a domain DisplayMode (active resolution and
@@ -354,13 +419,9 @@ fn mode_from_devmode(mode: &DEVMODEW) -> DisplayMode {
     }
 }
 
-/// Convert a `&str` to a `PCWSTR` (leaks the buffer).
-fn wide_ptr(s: &str) -> PCWSTR {
-    let mut buf: Vec<u16> = s.encode_utf16().collect();
-    buf.push(0);
-    let ptr: *const u16 = buf.as_ptr();
-    std::mem::forget(buf);
-    ptr
+/// Encode a `&str` as a null-terminated UTF-16 buffer for Win32 calls.
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]
@@ -463,5 +524,47 @@ mod tests {
             resolve_display_name(r"\\.\DISPLAY2", &[], "", ""),
             r"\\.\DISPLAY2"
         );
+    }
+
+    fn make_mode(width: u32, height: u32, bpp: u32, hz: u32, orient: Option<u32>) -> DEVMODEW {
+        let mut mode = init_devmode();
+        mode.dmPelsWidth = width;
+        mode.dmPelsHeight = height;
+        mode.dmBitsPerPel = bpp;
+        mode.dmDisplayFrequency = hz;
+        if let Some(o) = orient {
+            mode.dmFields |= DM_DISPLAYORIENTATION;
+            mode.Anonymous1.Anonymous2.dmDisplayOrientation = o;
+        }
+        mode
+    }
+
+    #[test]
+    fn supported_modes_matching_active_filters_dedups_and_sorts() {
+        let active = make_mode(2560, 1440, 32, 144, Some(0));
+        let candidates = vec![
+            make_mode(2560, 1440, 32, 144, Some(0)),
+            make_mode(2560, 1440, 32, 60, Some(0)),
+            make_mode(2560, 1440, 32, 120, Some(0)),
+            make_mode(2560, 1440, 32, 60, Some(0)), // duplicate
+            make_mode(2560, 1440, 32, 1, Some(0)),  // hardware default sentinel
+            make_mode(2560, 1440, 32, 0, Some(0)),  // default sentinel
+            make_mode(1920, 1080, 32, 165, Some(0)), // different resolution
+            make_mode(2560, 1440, 16, 75, Some(0)), // different bit depth
+            make_mode(2560, 1440, 32, 100, Some(1)), // different orientation
+        ];
+
+        let rates: Vec<u32> = supported_modes_matching_active(&active, &candidates)
+            .into_iter()
+            .map(|m| m.refresh_rate.0)
+            .collect();
+        assert_eq!(rates, vec![60, 120, 144]);
+    }
+
+    #[test]
+    fn supported_modes_matching_active_falls_back_to_active_mode() {
+        let active = make_mode(2560, 1440, 32, 144, Some(0));
+        let modes = supported_modes_matching_active(&active, &[]);
+        assert_eq!(modes, vec![mode_from_devmode(&active)]);
     }
 }

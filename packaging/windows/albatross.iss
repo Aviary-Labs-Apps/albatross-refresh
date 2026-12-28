@@ -1,5 +1,5 @@
 ; Albatross - Inno Setup script (task 07)
-; Per-user install: no admin / UAC prompt is required.
+; Installs under Program Files (requires administrator approval).
 ; The .ico (..\..\assets\packaging\albatross.ico) is the icon for
 ; the installer (SetupIconFile) and for the .exe (embed it with
 ; rcedit: rcedit target\release\albatross-app.exe --set-icon=assets\packaging\albatross.ico)
