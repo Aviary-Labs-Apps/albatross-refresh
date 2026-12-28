@@ -22,8 +22,8 @@ Usage (from the repository root):
 
     python3 packaging/generate_icons.py [source.png ...]
 
-Defaults to ``assets/icons/albatross-dark.png`` and
-``assets/icons/albatross-light.png``.
+Defaults to ``assets/icons/albatross-dark-square.webp`` and
+``assets/icons/albatross-light-square.webp``.
 """
 
 from __future__ import annotations
@@ -37,16 +37,39 @@ import zlib
 ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 # Linux hicolor PNG sizes (task 07).
 LINUX_SIZES = [16, 32, 48, 64, 128, 256, 512]
+# Pre-scaled 2x square header logos for the settings window (44x44 logical px)
+# to avoid jagged edges from high-ratio single-pass GPU bilinear downscaling.
+HEADER_SIZE = 88
 
 # Ignore stray near-invisible edge pixels (alpha 1..7) when trimming
-# transparent padding around the brand PNGs.
+# transparent padding around the brand assets.
 ALPHA_TRIM_THRESHOLD = 8
 
-# Defaults to the two original source icons.
+# Defaults to the two square source icons.
 DEFAULT_SOURCES = [
-    "assets/icons/albatross-dark.png",
-    "assets/icons/albatross-light.png",
+    "assets/icons/albatross-dark-square.webp",
+    "assets/icons/albatross-light-square.webp",
 ]
+
+
+def _decode_source(path: str) -> tuple[int, int, list[bytearray]]:
+    if path.lower().endswith(".webp"):
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise SystemExit(
+                f"Pillow is required to decode WebP source '{path}' "
+                "(install with `pip install pillow`, or pass decoded RGBA PNG paths)."
+            ) from exc
+        with Image.open(path) as img:
+            rgba = img.convert("RGBA")
+            w, h = rgba.size
+            raw = rgba.tobytes()
+            stride = w * 4
+            rows = [bytearray(raw[y * stride : (y + 1) * stride]) for y in range(h)]
+            return w, h, rows
+    with open(path, "rb") as fh:
+        return _decode_png(fh.read())
 
 
 # --- PNG decoding (8-bit, color type 6 = RGBA, non-interlaced) ---
@@ -350,9 +373,8 @@ def main(argv: list[str]) -> int:
 
     decoded = []
     for src in sources:
-        with open(os.path.join(repo, src), "rb") as fh:
-            data = fh.read()
-        w, h, rows = _decode_png(data)
+        src_path = src if os.path.isabs(src) else os.path.join(repo, src)
+        w, h, rows = _decode_source(src_path)
         decoded.append((src, w, h, rows, contrast_score(rows, w, h)))
 
     chosen = max(decoded, key=lambda item: item[4])
@@ -380,6 +402,22 @@ def main(argv: list[str]) -> int:
         os.makedirs(dest_dir, exist_ok=True)
         with open(os.path.join(dest_dir, "albatross.png"), "wb") as fh:
             fh.write(png)
+
+    # Pre-scale tightly trimmed header logos for both dark and light UI themes.
+    for src, w, h, rows, _score in decoded:
+        base = os.path.basename(src).lower()
+        if "dark" in base:
+            out_name = "header-dark.png"
+        elif "light" in base:
+            out_name = "header-light.png"
+        else:
+            continue
+        tw, th, trows = trim_transparent_padding(w, h, rows)
+        header_rows = fit_square(tw, th, trows, HEADER_SIZE)
+        header_path = os.path.join(out_dir, out_name)
+        with open(header_path, "wb") as fh:
+            fh.write(_encode_png(HEADER_SIZE, HEADER_SIZE, header_rows))
+        print(f"wrote {header_path} ({HEADER_SIZE}x{HEADER_SIZE})")
 
     print("readability check (16 px and 32 px):")
     for size in (16, 32):
