@@ -22,8 +22,8 @@ use windows_sys::Win32::System::SystemServices::{
     GUID_LIDSWITCH_STATE_CHANGE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetMessageW, RegisterClassW, HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC,
-    WM_POWERBROADCAST, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, GetMessageW, RegisterClassW, HWND_MESSAGE, MSG,
+    PBT_APMRESUMEAUTOMATIC, WM_POWERBROADCAST, WNDCLASSW,
 };
 
 /// Windows power monitor backend.
@@ -136,7 +136,7 @@ fn create_hidden_message_window() -> Result<HWND, PlatformError> {
         let class_name = wide_ptr(CLASS_NAME);
         let wndclass = WNDCLASSW {
             style: 0,
-            lpfnWndProc: None,
+            lpfnWndProc: Some(DefWindowProcW),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: 0,
