@@ -9,7 +9,7 @@ albatross-platform = { path = "../albatross-platform" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 dark-light = "3"
 slint = "1"
 auto-launch = "0.6"

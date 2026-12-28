@@ -67,18 +67,14 @@ export component SettingsWindow inherits Window {
                         alignment: center;
 
                         Image {
+                            // Use pre-scaled 2x (88x88) trimmed header assets so GPU
+                            // bilinear filtering stays within 1x-2x across common DPIs.
                             source: Theme.is_dark
-                                ? @image-url("../../../assets/icons/albatross-dark.png")
-                                : @image-url("../../../assets/icons/albatross-light.png");
-                            // Crop transparent padding around the 2048x2048 brand mark
-                            // so the bird fills its box cleanly without distorting aspect ratio.
-                            source-clip-x: 146;
-                            source-clip-y: 684;
-                            source-clip-width: 1754;
-                            source-clip-height: 679;
+                                ? @image-url("../../../assets/packaging/header-dark.png")
+                                : @image-url("../../../assets/packaging/header-light.png");
                             image-fit: contain;
-                            width: 84px;
-                            height: 34px;
+                            width: 44px;
+                            height: 44px;
                         }
                     }
 

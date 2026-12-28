@@ -64,15 +64,61 @@ pub struct TrayIconImage {
 }
 
 const TRAY_ICON_SIZE: u32 = 32;
+const SUPERSAMPLE: u32 = 4;
 // Ignore stray near-invisible edge pixels (alpha 1..7) when trimming
-// transparent padding around the brand PNGs.
+// transparent padding around the brand assets.
 const ALPHA_TRIM_THRESHOLD: u8 = 8;
 
-/// Crop transparent padding and fit the image into a square canvas of
-/// `size` pixels with zero margin on the limiting axis, preserving
-/// aspect ratio.
-fn trim_and_fit_square(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
+/// Bilinearly sample `img` in premultiplied RGBA space to avoid dark fringes
+/// around transparent edges.
+fn sample_premultiplied_bilinear(img: &image::RgbaImage, x: f64, y: f64) -> [f64; 4] {
     let (w, h) = img.dimensions();
+    if x < -0.5 || y < -0.5 || x > (w as f64 - 0.5) || y > (h as f64 - 0.5) {
+        return [0.0; 4];
+    }
+    let cx = x.clamp(0.0, (w - 1) as f64);
+    let cy = y.clamp(0.0, (h - 1) as f64);
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = cx - x0 as f64;
+    let fy = cy - y0 as f64;
+
+    let premul = |px: u32, py: u32| -> [f64; 4] {
+        let p = img.get_pixel(px, py);
+        let a = f64::from(p[3]) / 255.0;
+        [
+            f64::from(p[0]) / 255.0 * a,
+            f64::from(p[1]) / 255.0 * a,
+            f64::from(p[2]) / 255.0 * a,
+            a,
+        ]
+    };
+
+    let p00 = premul(x0, y0);
+    let p10 = premul(x1, y0);
+    let p01 = premul(x0, y1);
+    let p11 = premul(x1, y1);
+
+    let mut out = [0.0; 4];
+    for c in 0..4 {
+        let top = p00[c] * (1.0 - fx) + p10[c] * fx;
+        let bot = p01[c] * (1.0 - fx) + p11[c] * fx;
+        out[c] = top * (1.0 - fy) + bot * fy;
+    }
+    out
+}
+
+/// Trim transparent padding and fit the image into a square canvas of
+/// `size` pixels using 4x4 supersampled premultiplied-alpha resampling,
+/// preserving aspect ratio with zero margin on the limiting axis.
+fn render_tray_icon(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 || size == 0 {
+        return image::RgbaImage::new(size, size);
+    }
+
     let mut min_x = w;
     let mut min_y = h;
     let mut max_x = 0;
@@ -89,64 +135,74 @@ fn trim_and_fit_square(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
         }
     }
 
-    let cropped = if found {
-        image::imageops::crop_imm(img, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
-            .to_image()
-    } else {
-        img.clone()
-    };
-
-    let (cw, ch) = cropped.dimensions();
-    if cw == 0 || ch == 0 || size == 0 {
+    if !found {
         return image::RgbaImage::new(size, size);
     }
-    let (dst_w, dst_h) = if cw >= ch {
-        let scaled_h = ((ch as f32 / cw as f32) * size as f32)
-            .round()
-            .clamp(1.0, size as f32) as u32;
-        (size, scaled_h)
-    } else {
-        let scaled_w = ((cw as f32 / ch as f32) * size as f32)
-            .round()
-            .clamp(1.0, size as f32) as u32;
-        (scaled_w, size)
-    };
 
-    let resized = image::imageops::resize(
-        &cropped,
-        dst_w,
-        dst_h,
-        image::imageops::FilterType::Lanczos3,
-    );
+    let trim_w = (max_x - min_x + 1) as f64;
+    let trim_h = (max_y - min_y + 1) as f64;
+    let trim_cx = (min_x as f64 + max_x as f64) * 0.5;
+    let trim_cy = (min_y as f64 + max_y as f64) * 0.5;
+    let inv_scale = trim_w.max(trim_h) / size as f64;
+    let out_center = size as f64 * 0.5;
+    let samples_per_axis = SUPERSAMPLE as f64;
+    let total_samples = (SUPERSAMPLE * SUPERSAMPLE) as f64;
+
     let mut canvas = image::RgbaImage::new(size, size);
-    let offset_x = (size - dst_w) / 2;
-    let offset_y = (size - dst_h) / 2;
-    image::imageops::overlay(
-        &mut canvas,
-        &resized,
-        i64::from(offset_x),
-        i64::from(offset_y),
-    );
+    for oy in 0..size {
+        for ox in 0..size {
+            let mut acc = [0.0f64; 4];
+            for sy in 0..SUPERSAMPLE {
+                let py = oy as f64 + (sy as f64 + 0.5) / samples_per_axis;
+                let src_y = (py - out_center) * inv_scale + trim_cy;
+                for sx in 0..SUPERSAMPLE {
+                    let px = ox as f64 + (sx as f64 + 0.5) / samples_per_axis;
+                    let src_x = (px - out_center) * inv_scale + trim_cx;
+                    let sample = sample_premultiplied_bilinear(img, src_x, src_y);
+                    for c in 0..4 {
+                        acc[c] += sample[c];
+                    }
+                }
+            }
+
+            let a = (acc[3] / total_samples).clamp(0.0, 1.0);
+            if a > 0.0 {
+                let r = ((acc[0] / total_samples) / a).clamp(0.0, 1.0);
+                let g = ((acc[1] / total_samples) / a).clamp(0.0, 1.0);
+                let b = ((acc[2] / total_samples) / a).clamp(0.0, 1.0);
+                canvas.put_pixel(
+                    ox,
+                    oy,
+                    image::Rgba([
+                        (r * 255.0).round() as u8,
+                        (g * 255.0).round() as u8,
+                        (b * 255.0).round() as u8,
+                        (a * 255.0).round() as u8,
+                    ]),
+                );
+            }
+        }
+    }
     canvas
 }
 
-/// Decode the embedded dark or light PNG, trim transparent padding,
+/// Decode the embedded dark or light WebP logo, trim transparent padding,
 /// and fit it to a 32x32 RGBA canvas.
 pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
     let (label, bytes) = if dark {
         (
-            "albatross-dark.png",
-            include_bytes!("../../../assets/icons/albatross-dark.png").as_slice(),
+            "albatross-dark-square.webp",
+            include_bytes!("../../../assets/icons/albatross-dark-square.webp").as_slice(),
         )
     } else {
         (
-            "albatross-light.png",
-            include_bytes!("../../../assets/icons/albatross-light.png").as_slice(),
+            "albatross-light-square.webp",
+            include_bytes!("../../../assets/icons/albatross-light-square.webp").as_slice(),
         )
     };
     let img =
         image::load_from_memory(bytes).map_err(|err| format!("failed to decode {label}: {err}"))?;
-    let rgba = trim_and_fit_square(&img.into_rgba8(), TRAY_ICON_SIZE);
+    let rgba = render_tray_icon(&img.into_rgba8(), TRAY_ICON_SIZE);
     let (width, height) = rgba.dimensions();
     Ok(TrayIconImage {
         rgba: rgba.into_raw(),
@@ -332,17 +388,17 @@ mod tests {
                 |x: usize| (0..icon.height as usize).any(|y| icon.rgba[(y * 32 + x) * 4 + 3] > 0);
             assert!(
                 has_alpha_at_col(0),
-                "expected trimmed icon to touch left edge (dark={dark})"
+                "expected icon to touch left edge (dark={dark})"
             );
             assert!(
                 has_alpha_at_col(31),
-                "expected trimmed icon to touch right edge (dark={dark})"
+                "expected icon to touch right edge (dark={dark})"
             );
         }
     }
 
     #[test]
-    fn trim_and_fit_square_ignores_faint_edge_specks() {
+    fn render_tray_icon_ignores_faint_edge_specks() {
         let mut img = image::RgbaImage::new(100, 100);
         // Faint speck outside the real mark.
         img.put_pixel(0, 0, image::Rgba([255, 255, 255, 1]));
@@ -352,7 +408,7 @@ mod tests {
                 img.put_pixel(x, y, image::Rgba([100, 180, 170, 255]));
             }
         }
-        let fitted = trim_and_fit_square(&img, 32);
+        let fitted = render_tray_icon(&img, 32);
         assert_eq!(fitted.dimensions(), (32, 32));
         // Full 32px width filled; height scales proportionally to 16px centered vertically.
         assert!(fitted.get_pixel(0, 16)[3] > 0);
