@@ -1,26 +1,36 @@
 //! System tray (task 05).
 //!
 //! The tray is built from `tray-icon` (with the `ksni` feature on
-//! Linux so it uses D-Bus StatusNotifierItem without GTK3). Icons
-//! are embedded at compile time via `include_bytes!` and decoded
-//! with the `image` crate, then downscaled to a 32x32 RGBA buffer.
-//! The icon variant is selected from the OS theme (via
-//! `dark-light`), not from the app's internal Dark/Light setting.
+//! Linux so it uses D-Bus StatusNotifierItem without GTK3). On
+//! Windows, `TrayHandle` must be created and kept alive on the main
+//! thread so the Slint/winit event loop pumps messages for the tray's
+//! hidden Win32 window (right-click context menu, hover, etc.).
+//!
+//! Icons are embedded at compile time via `include_bytes!` and
+//! decoded with the `image` crate, then downscaled to a 32x32 RGBA
+//! buffer. The icon variant follows the OS theme (via `dark-light`),
+//! not the app's internal Dark/Light setting.
 
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crate::daemon::{is_quit, lock_state, select_active_display, RuntimeState, TrayAction};
 use albatross_core::state::DisplayInfo;
-use albatross_platform::PlatformError;
-
 use tray_icon::menu::{
     CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-/// Model of the tray menu, derived from the shared runtime state
-/// and the active display.
+/// Parsed action emitted from the tray context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Pause,
+    OpenSettings,
+    Quit,
+    OverrideHz(u32),
+    Unknown,
+}
+
+/// Model of the tray menu, derived from the current status and the
+/// active display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayMenuModel {
     pub status_line: String,
@@ -29,15 +39,19 @@ pub struct TrayMenuModel {
 }
 
 impl TrayMenuModel {
-    pub fn from(state: &RuntimeState, display: &DisplayInfo) -> Self {
-        Self {
-            status_line: state.status_line.clone(),
-            paused: state.paused,
-            rates: display
+    pub fn from_status(status_line: String, paused: bool, display: Option<&DisplayInfo>) -> Self {
+        let rates = match display {
+            Some(display) => display
                 .supported_modes
                 .iter()
                 .map(|m| m.refresh_rate.0)
                 .collect(),
+            None => Vec::new(),
+        };
+        Self {
+            status_line,
+            paused,
+            rates,
         }
     }
 }
@@ -49,42 +63,140 @@ pub struct TrayIconImage {
     pub height: u32,
 }
 
-/// Decode an embedded PNG and downscale it to a 32x32 RGBA buffer.
-pub fn load_tray_icon(path: &str) -> Result<TrayIconImage, String> {
-    let img = match path {
-        "../../../assets/icons/albatross-dark.png" => {
-            let bytes = include_bytes!("../../../assets/icons/albatross-dark.png");
-            image::load_from_memory(bytes)
-                .map_err(|err| format!("failed to decode {path}: {err}"))?
-        }
-        _ => {
-            let bytes = include_bytes!("../../../assets/icons/albatross-light.png");
-            image::load_from_memory(bytes)
-                .map_err(|err| format!("failed to decode {path}: {err}"))?
-        }
+/// Decode the embedded dark or light PNG and downscale to 32x32 RGBA.
+pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
+    let (label, bytes) = if dark {
+        (
+            "albatross-dark.png",
+            include_bytes!("../../../assets/icons/albatross-dark.png").as_slice(),
+        )
+    } else {
+        (
+            "albatross-light.png",
+            include_bytes!("../../../assets/icons/albatross-light.png").as_slice(),
+        )
     };
-    // Downscale to a crisp tray size.
+    let img =
+        image::load_from_memory(bytes).map_err(|err| format!("failed to decode {label}: {err}"))?;
     let img = img.thumbnail(32, 32);
     let rgba = img.into_rgba8();
+    let (width, height) = rgba.dimensions();
     Ok(TrayIconImage {
         rgba: rgba.into_raw(),
-        width: 32,
-        height: 32,
+        width,
+        height,
     })
+}
+
+/// Parse a native menu item id into a [`TrayEvent`].
+pub fn parse_menu_event_id(id: &str) -> TrayEvent {
+    match id {
+        "pause" => TrayEvent::Pause,
+        "open_settings" => TrayEvent::OpenSettings,
+        "quit" => TrayEvent::Quit,
+        other => match other.parse::<u32>() {
+            Ok(hz) => TrayEvent::OverrideHz(hz),
+            Err(_) => TrayEvent::Unknown,
+        },
+    }
+}
+
+/// Live handle to the system tray icon and mutable menu items.
+///
+/// Must be created and dropped on the main thread (where the Slint
+/// event loop pumps Win32 messages on Windows).
+pub struct TrayHandle {
+    tray: TrayIcon,
+    status_item: MenuItem,
+    pause_item: CheckMenuItem,
+}
+
+impl TrayHandle {
+    /// Create the tray icon and context menu on the current thread.
+    pub fn new(model: &TrayMenuModel, dark: bool) -> Result<Self, String> {
+        let (menu, status_item, pause_item) = build_menu(model)?;
+        let icon = build_icon(dark)?;
+        let tray = TrayIconBuilder::new()
+            .with_id("albatross")
+            .with_menu(menu)
+            .with_menu_on_right_click(true)
+            .with_menu_on_left_click(true)
+            .with_icon(icon)
+            .with_tooltip("Albatross Refresh Control")
+            .build()
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            tray,
+            status_item,
+            pause_item,
+        })
+    }
+
+    /// Update the disabled status readout at the top of the menu.
+    pub fn set_status(&self, text: &str) {
+        self.status_item.set_text(text);
+    }
+
+    /// Return the current checked state of the pause toggle.
+    pub fn is_paused(&self) -> bool {
+        self.pause_item.is_checked()
+    }
+
+    /// Swap the tray icon to match the OS dark/light theme.
+    pub fn set_icon_dark(&self, dark: bool) {
+        if let Ok(icon) = build_icon(dark) {
+            let _ = self.tray.set_icon(Some(icon));
+        }
+    }
+}
+
+/// Register the global menu event handler, forwarding parsed events
+/// without blocking the tray window procedure.
+pub fn install_menu_event_handler(on_event: impl Fn(TrayEvent) + Send + Sync + 'static) {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+        on_event(parse_menu_event_id(event.id.0.as_str()));
+    })));
+}
+
+/// Clear the global menu event handler during shutdown.
+pub fn clear_menu_event_handler() {
+    MenuEvent::set_event_handler(None);
+}
+
+/// Detect whether the OS theme is currently dark.
+pub fn os_theme_is_dark() -> bool {
+    matches!(dark_light::detect(), Ok(dark_light::Mode::Dark))
+}
+
+/// Spawn an event-driven watcher for OS dark/light theme changes.
+pub fn spawn_theme_watcher(on_change: impl Fn(bool) + Send + 'static) {
+    std::thread::spawn(move || {
+        let watcher = match dark_light::subscribe() {
+            Ok(watcher) => watcher,
+            Err(_) => return,
+        };
+        for mode in watcher.iter() {
+            let is_dark = matches!(mode, dark_light::Mode::Dark);
+            on_change(is_dark);
+        }
+    });
+}
+
+fn build_icon(dark: bool) -> Result<Icon, String> {
+    let icon_img = load_tray_icon_for_theme(dark)?;
+    Icon::from_rgba(icon_img.rgba, icon_img.width, icon_img.height).map_err(|err| err.to_string())
 }
 
 /// Build the tray menu (status line, separator, pause toggle,
 /// override submenu, separator, open settings, quit).
-///
-/// Also returns the `CheckMenuItem` handle for the pause toggle so
-/// the checked state can be observed after clicks.
-fn build_menu(model: &TrayMenuModel) -> Result<(Box<dyn ContextMenu>, CheckMenuItem), String> {
+fn build_menu(
+    model: &TrayMenuModel,
+) -> Result<(Box<dyn ContextMenu>, MenuItem, CheckMenuItem), String> {
     let menu = Menu::new();
 
     // Disabled status line.
     let status = MenuItem::new(model.status_line.clone(), false, None);
     menu.append(&status).map_err(|err| err.to_string())?;
-    // Separator.
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|err| err.to_string())?;
 
@@ -105,150 +217,49 @@ fn build_menu(model: &TrayMenuModel) -> Result<(Box<dyn ContextMenu>, CheckMenuI
         .iter()
         .map(|&hz| MenuItem::with_id(hz.to_string(), format!("Override {hz} Hz"), true, None))
         .collect();
-    let mut rate_refs: Vec<&dyn IsMenuItem> = Vec::new();
+    let mut rate_refs: Vec<&dyn IsMenuItem> = Vec::with_capacity(rate_items.len());
     for item in &rate_items {
         rate_refs.push(item);
     }
-    let submenu = match Submenu::with_items("Override Refresh Rate", true, &rate_refs) {
-        Ok(submenu) => submenu,
-        Err(err) => return Err(err.to_string()),
-    };
+    let submenu = Submenu::with_items("Override Refresh Rate", true, &rate_refs)
+        .map_err(|err| err.to_string())?;
     menu.append(&submenu).map_err(|err| err.to_string())?;
 
-    // Separator.
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|err| err.to_string())?;
 
-    // Open Settings…
     let open = MenuItem::with_id("open_settings", "Open Settings…", true, None);
     menu.append(&open).map_err(|err| err.to_string())?;
 
-    // Quit Albatross.
     let quit = MenuItem::with_id("quit", "Quit Albatross", true, None);
     menu.append(&quit).map_err(|err| err.to_string())?;
 
-    Ok((Box::new(menu), pause))
+    Ok((Box::new(menu), status, pause))
 }
 
-/// Create a tray icon for the given menu and OS theme.
-fn create_tray(menu: Box<dyn ContextMenu>, dark: bool) -> Result<TrayIcon, String> {
-    let path = if dark {
-        "../../../assets/icons/albatross-dark.png"
-    } else {
-        "../../../assets/icons/albatross-light.png"
-    };
-    let icon_img = load_tray_icon(path)?;
-    let icon = Icon::from_rgba(icon_img.rgba, icon_img.width, icon_img.height)
-        .map_err(|err| err.to_string())?;
-    TrayIconBuilder::new()
-        .with_id("albatross")
-        .with_menu(menu)
-        .with_icon(icon)
-        .with_tooltip("Albatross Refresh Control")
-        .build()
-        .map_err(|err| err.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Run the tray until a quit is requested.
-///
-/// Menu events are drained; the quit action sets `state.quit`.
-pub fn run(
-    state: Arc<Mutex<RuntimeState>>,
-    displays: Vec<DisplayInfo>,
-    apply_rate: Arc<dyn Fn(u32) -> Result<(), PlatformError> + Send + Sync>,
-    open_tx: Sender<TrayAction>,
-) -> Result<(), String> {
-    // Build the model from the current state and the active display.
-    let model = {
-        let state_guard = lock_state(&state);
-        match select_active_display(&displays) {
-            Some(display) => TrayMenuModel::from(&state_guard, display),
-            None => TrayMenuModel {
-                status_line: "unknown".to_string(),
-                paused: false,
-                rates: Vec::new(),
-            },
-        }
-    };
-    let (menu_box, pause) = build_menu(&model)?;
-    // Detect the OS theme (dark-light), not the app setting.
-    let dark = os_theme_is_dark();
-    let tray = create_tray(menu_box, dark)?;
+    #[test]
+    fn parse_menu_event_id_handles_known_and_override_ids() {
+        assert_eq!(parse_menu_event_id("pause"), TrayEvent::Pause);
+        assert_eq!(
+            parse_menu_event_id("open_settings"),
+            TrayEvent::OpenSettings
+        );
+        assert_eq!(parse_menu_event_id("quit"), TrayEvent::Quit);
+        assert_eq!(parse_menu_event_id("144"), TrayEvent::OverrideHz(144));
+        assert_eq!(parse_menu_event_id("invalid"), TrayEvent::Unknown);
+    }
 
-    // Channel for OS theme changes (event-driven, not polling).
-    let (dark_tx, dark_rx) = std::sync::mpsc::channel::<bool>();
-    spawn_theme_watcher(dark_tx);
-
-    // Drain menu events.
-    loop {
-        // Check for a quit request.
-        if is_quit(&state) {
-            break;
-        }
-        // Apply any OS theme change.
-        while let Ok(dark_now) = dark_rx.try_recv() {
-            let path = if dark_now {
-                "../../../assets/icons/albatross-dark.png"
-            } else {
-                "../../../assets/icons/albatross-light.png"
-            };
-            if let Ok(img) = load_tray_icon(path) {
-                if let Ok(icon) = Icon::from_rgba(img.rgba, img.width, img.height) {
-                    let _ = tray.set_icon(Some(icon));
-                }
-            }
-        }
-        let event = match MenuEvent::receiver().recv() {
-            Ok(event) => event,
-            Err(_) => break,
-        };
-        match event.id.0.as_str() {
-            "pause" => {
-                // The native menu toggled the check; sync our
-                // runtime state.
-                let checked = pause.is_checked();
-                if let Ok(mut st) = state.lock() {
-                    st.paused = checked;
-                }
-            }
-            "open_settings" => {
-                // Clean event hook for task 06 (Slint UI).
-                let _ = open_tx.send(TrayAction::OpenSettings);
-            }
-            "quit" => {
-                if let Ok(mut st) = state.lock() {
-                    st.quit = true;
-                }
-                break;
-            }
-            id => {
-                // An override rate item: the id is the hz.
-                if let Ok(hz) = id.parse::<u32>() {
-                    if let Err(err) = apply_rate(hz) {
-                        eprintln!("albatross: failed to apply {hz} Hz: {err}");
-                    }
-                }
-            }
+    #[test]
+    fn load_tray_icon_decodes_both_theme_variants() {
+        for dark in [true, false] {
+            let icon = load_tray_icon_for_theme(dark).expect("decode tray icon");
+            assert_eq!(icon.width, 32);
+            assert_eq!(icon.height, 32);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         }
     }
-    Ok(())
-}
-
-fn os_theme_is_dark() -> bool {
-    matches!(dark_light::detect(), Ok(dark_light::Mode::Dark))
-}
-
-fn spawn_theme_watcher(dark_tx: std::sync::mpsc::Sender<bool>) {
-    std::thread::spawn(move || {
-        let watcher = match dark_light::subscribe() {
-            Ok(watcher) => watcher,
-            Err(_) => return,
-        };
-        for mode in watcher.iter() {
-            // Event-driven: the watcher only yields when the OS
-            // theme changes.
-            let is_dark = matches!(mode, dark_light::Mode::Dark);
-            let _ = dark_tx.send(is_dark);
-        }
-    });
 }
