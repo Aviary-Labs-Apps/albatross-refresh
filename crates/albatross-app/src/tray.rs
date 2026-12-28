@@ -63,7 +63,75 @@ pub struct TrayIconImage {
     pub height: u32,
 }
 
-/// Decode the embedded dark or light PNG and downscale to 32x32 RGBA.
+const TRAY_ICON_SIZE: u32 = 32;
+// Ignore stray near-invisible edge pixels (alpha 1..7) when trimming
+// transparent padding around the brand PNGs.
+const ALPHA_TRIM_THRESHOLD: u8 = 8;
+
+/// Crop transparent padding and fit the image into a square canvas of
+/// `size` pixels with zero margin on the limiting axis, preserving
+/// aspect ratio.
+fn trim_and_fit_square(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    let mut found = false;
+
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if pixel[3] >= ALPHA_TRIM_THRESHOLD {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            found = true;
+        }
+    }
+
+    let cropped = if found {
+        image::imageops::crop_imm(img, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+            .to_image()
+    } else {
+        img.clone()
+    };
+
+    let (cw, ch) = cropped.dimensions();
+    if cw == 0 || ch == 0 || size == 0 {
+        return image::RgbaImage::new(size, size);
+    }
+    let (dst_w, dst_h) = if cw >= ch {
+        let scaled_h = ((ch as f32 / cw as f32) * size as f32)
+            .round()
+            .clamp(1.0, size as f32) as u32;
+        (size, scaled_h)
+    } else {
+        let scaled_w = ((cw as f32 / ch as f32) * size as f32)
+            .round()
+            .clamp(1.0, size as f32) as u32;
+        (scaled_w, size)
+    };
+
+    let resized = image::imageops::resize(
+        &cropped,
+        dst_w,
+        dst_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut canvas = image::RgbaImage::new(size, size);
+    let offset_x = (size - dst_w) / 2;
+    let offset_y = (size - dst_h) / 2;
+    image::imageops::overlay(
+        &mut canvas,
+        &resized,
+        i64::from(offset_x),
+        i64::from(offset_y),
+    );
+    canvas
+}
+
+/// Decode the embedded dark or light PNG, trim transparent padding,
+/// and fit it to a 32x32 RGBA canvas.
 pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
     let (label, bytes) = if dark {
         (
@@ -78,8 +146,7 @@ pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
     };
     let img =
         image::load_from_memory(bytes).map_err(|err| format!("failed to decode {label}: {err}"))?;
-    let img = img.thumbnail(32, 32);
-    let rgba = img.into_rgba8();
+    let rgba = trim_and_fit_square(&img.into_rgba8(), TRAY_ICON_SIZE);
     let (width, height) = rgba.dimensions();
     Ok(TrayIconImage {
         rgba: rgba.into_raw(),
@@ -254,12 +321,43 @@ mod tests {
     }
 
     #[test]
-    fn load_tray_icon_decodes_both_theme_variants() {
+    fn load_tray_icon_decodes_both_theme_variants_without_horizontal_padding() {
         for dark in [true, false] {
             let icon = load_tray_icon_for_theme(dark).expect("decode tray icon");
             assert_eq!(icon.width, 32);
             assert_eq!(icon.height, 32);
             assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+
+            let has_alpha_at_col =
+                |x: usize| (0..icon.height as usize).any(|y| icon.rgba[(y * 32 + x) * 4 + 3] > 0);
+            assert!(
+                has_alpha_at_col(0),
+                "expected trimmed icon to touch left edge (dark={dark})"
+            );
+            assert!(
+                has_alpha_at_col(31),
+                "expected trimmed icon to touch right edge (dark={dark})"
+            );
         }
+    }
+
+    #[test]
+    fn trim_and_fit_square_ignores_faint_edge_specks() {
+        let mut img = image::RgbaImage::new(100, 100);
+        // Faint speck outside the real mark.
+        img.put_pixel(0, 0, image::Rgba([255, 255, 255, 1]));
+        // Solid 20x10 rectangle in the center.
+        for y in 45..55 {
+            for x in 40..60 {
+                img.put_pixel(x, y, image::Rgba([100, 180, 170, 255]));
+            }
+        }
+        let fitted = trim_and_fit_square(&img, 32);
+        assert_eq!(fitted.dimensions(), (32, 32));
+        // Full 32px width filled; height scales proportionally to 16px centered vertically.
+        assert!(fitted.get_pixel(0, 16)[3] > 0);
+        assert!(fitted.get_pixel(31, 16)[3] > 0);
+        assert_eq!(fitted.get_pixel(16, 0)[3], 0);
+        assert_eq!(fitted.get_pixel(16, 31)[3], 0);
     }
 }

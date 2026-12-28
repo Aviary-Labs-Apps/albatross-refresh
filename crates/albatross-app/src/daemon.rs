@@ -11,6 +11,7 @@
 //!   debounce window).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -545,6 +546,52 @@ fn with_controller(f: impl FnOnce(&mut AppController)) {
     });
 }
 
+/// Build unique, human-readable dropdown labels aligned 1:1 with `displays`.
+/// Duplicate names are disambiguated with a 1-based suffix (e.g. `"G27Q (2)"`).
+fn format_display_labels(displays: &[DisplayInfo]) -> Vec<String> {
+    let base_names: Vec<String> = displays
+        .iter()
+        .map(|d| {
+            let trimmed = d.name.trim();
+            if trimmed.is_empty() {
+                d.id.clone()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &base_names {
+        *counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    base_names
+        .iter()
+        .map(|name| {
+            if counts.get(name.as_str()).copied().unwrap_or(0) > 1 {
+                let idx = seen.entry(name.as_str()).or_insert(0);
+                *idx += 1;
+                format!("{name} ({idx})")
+            } else {
+                name.clone()
+            }
+        })
+        .collect()
+}
+
+/// Resolve a dropdown label produced by `format_display_labels` back to
+/// its stable `DisplayInfo::id`.
+fn display_id_for_label<'a>(displays: &'a [DisplayInfo], label: &str) -> Option<&'a str> {
+    let labels = format_display_labels(displays);
+    labels
+        .iter()
+        .position(|item| item == label)
+        .and_then(|idx| displays.get(idx))
+        .map(|d| d.id.as_str())
+}
+
 impl AppController {
     fn selected_display(&self) -> Option<&DisplayInfo> {
         let selected_id = self.selected_display_id.as_deref()?;
@@ -577,11 +624,20 @@ impl AppController {
     fn build_settings_data(&self) -> SettingsData {
         let runtime = lock_state(&self.runtime_state).clone();
         let display = self.selected_display();
-        let selected_display = display.map(|d| d.id.clone()).unwrap_or_default();
-        let rule = if selected_display.is_empty() {
+        let display_names = format_display_labels(&self.displays);
+        let selected_display_id = display.map(|d| d.id.as_str()).unwrap_or("");
+        let selected_display = display
+            .and_then(|target| {
+                self.displays
+                    .iter()
+                    .position(|d| d.id == target.id)
+                    .and_then(|idx| display_names.get(idx).cloned())
+            })
+            .unwrap_or_default();
+        let rule = if selected_display_id.is_empty() {
             default_rule_for_display(false)
         } else {
-            self.rule_for(&selected_display)
+            self.rule_for(selected_display_id)
         };
         let rates: Vec<RefreshRateHz> = display.map(supported_hz).unwrap_or_default();
         let hz_options: Vec<String> = rates.iter().map(|r| r.0.to_string()).collect();
@@ -604,7 +660,7 @@ impl AppController {
                 runtime.status_line
             },
             status_kind: runtime.status_kind,
-            display_names: self.displays.iter().map(|d| d.id.clone()).collect(),
+            display_names,
             selected_display,
             display_enabled: rule.enabled,
             hz_options_ac: hz_options.clone(),
@@ -695,10 +751,12 @@ impl AppController {
 
 fn build_settings_callbacks() -> SettingsCallbacks {
     SettingsCallbacks {
-        on_display_selected: Box::new(|id| {
+        on_display_selected: Box::new(|label| {
             with_controller(|ctrl| {
-                ctrl.selected_display_id = Some(id);
-                ctrl.refresh_settings();
+                if let Some(id) = display_id_for_label(&ctrl.displays, &label) {
+                    ctrl.selected_display_id = Some(id.to_string());
+                    ctrl.refresh_settings();
+                }
             });
         }),
         on_display_enabled_toggled: Box::new(|enabled| {
@@ -1139,5 +1197,58 @@ mod tests {
         assert!(!effective_is_dark(ThemePreference::Light, true));
         assert!(effective_is_dark(ThemePreference::System, true));
         assert!(!effective_is_dark(ThemePreference::System, false));
+    }
+
+    #[test]
+    fn format_display_labels_uses_friendly_names_and_disambiguates_duplicates() {
+        let displays = vec![
+            DisplayInfo {
+                id: r"\\.\DISPLAY1".to_string(),
+                name: "G27Q".to_string(),
+                is_internal: false,
+                current_mode: mode(144),
+                supported_modes: vec![mode(60), mode(144)],
+            },
+            DisplayInfo {
+                id: r"\\.\DISPLAY2".to_string(),
+                name: "G27Q".to_string(),
+                is_internal: false,
+                current_mode: mode(144),
+                supported_modes: vec![mode(60), mode(144)],
+            },
+            DisplayInfo {
+                id: r"\\.\DISPLAY3".to_string(),
+                name: "Built-in Display".to_string(),
+                is_internal: true,
+                current_mode: mode(165),
+                supported_modes: vec![mode(60), mode(165)],
+            },
+            DisplayInfo {
+                id: r"\\.\DISPLAY4".to_string(),
+                name: "   ".to_string(),
+                is_internal: false,
+                current_mode: mode(60),
+                supported_modes: vec![mode(60)],
+            },
+        ];
+
+        let labels = format_display_labels(&displays);
+        assert_eq!(
+            labels,
+            vec!["G27Q (1)", "G27Q (2)", "Built-in Display", r"\\.\DISPLAY4",]
+        );
+        assert_eq!(
+            display_id_for_label(&displays, "G27Q (2)"),
+            Some(r"\\.\DISPLAY2")
+        );
+        assert_eq!(
+            display_id_for_label(&displays, "Built-in Display"),
+            Some(r"\\.\DISPLAY3")
+        );
+        assert_eq!(
+            display_id_for_label(&displays, r"\\.\DISPLAY4"),
+            Some(r"\\.\DISPLAY4")
+        );
+        assert_eq!(display_id_for_label(&displays, "Missing"), None);
     }
 }

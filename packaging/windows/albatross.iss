@@ -32,3 +32,6 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Icons]
 Name: "{autoprograms}\Albatross"; Filename: "{app}\albatross-app.exe"
 Name: "{autodesktop}\Albatross"; Filename: "{app}\albatross-app.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\albatross-app.exe"; Description: "{cm:LaunchProgram,Albatross}"; Flags: nowait postinstall skipifsilent runasoriginaluser
