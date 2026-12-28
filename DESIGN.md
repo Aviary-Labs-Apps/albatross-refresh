@@ -8,8 +8,8 @@ This document defines the visual design system, color palette, typography, and c
 
 | File | Background Surface | Where Used |
 |---|---|---|
-| `assets/icons/albatross-dark.png` | Dark (`#0F1417`, `#161D22`, dark OS panels) | Dark mode UI header (default), dark OS tray |
-| `assets/icons/albatross-light.png` | Light (`#F6F8F9`, `#FFFFFF`, light OS panels) | Light mode UI header, light OS tray |
+| `assets/icons/albatross-dark-square.webp` | Dark (`#0F1417`, `#161D22`, dark OS panels) | Dark mode UI header (default), dark OS tray |
+| `assets/icons/albatross-light-square.webp` | Light (`#F6F8F9`, `#FFFFFF`, light OS panels) | Light mode UI header, light OS tray |
 
 Do not invent, redraw, or replace these files with inline SVG paths or emoji. Always preserve aspect ratio.
 

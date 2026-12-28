@@ -1,8 +1,8 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/icons/albatross-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/icons/albatross-light.png">
-    <img alt="Albatross Refresh Control logo" src="assets/icons/albatross-dark.png" width="160">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/icons/albatross-dark-square.webp">
+    <source media="(prefers-color-scheme: light)" srcset="assets/icons/albatross-light-square.webp">
+    <img alt="Albatross Refresh Control logo" src="assets/icons/albatross-dark-square.webp" width="160">
   </picture>
   <h1>Albatross Refresh Control</h1>
   <p>Event-driven laptop refresh rate switching for Windows 11 and Linux.</p>
@@ -76,8 +76,8 @@ cargo fmt --check                   # formatting gate
 cargo clippy --all-targets -- -D warnings   # lint gate
 ```
 
-Regenerate the packaging icons (pure standard-library Python, no
-third-party packages required):
+Regenerate the packaging icons (uses Pillow when reading `.webp`
+sources; pure standard-library Python for RGBA `.png` inputs):
 
 ```bash
 python3 packaging/generate_icons.py
