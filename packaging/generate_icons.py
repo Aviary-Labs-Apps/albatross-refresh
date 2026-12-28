@@ -38,6 +38,10 @@ ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 # Linux hicolor PNG sizes (task 07).
 LINUX_SIZES = [16, 32, 48, 64, 128, 256, 512]
 
+# Ignore stray near-invisible edge pixels (alpha 1..7) when trimming
+# transparent padding around the brand PNGs.
+ALPHA_TRIM_THRESHOLD = 8
+
 # Defaults to the two original source icons.
 DEFAULT_SOURCES = [
     "assets/icons/albatross-dark.png",
@@ -175,6 +179,51 @@ def resize_pixels(width: int, height: int, rows: list[bytearray], out_w: int, ou
     return out_rows
 
 
+def trim_transparent_padding(
+    width: int, height: int, rows: list[bytearray], threshold: int = ALPHA_TRIM_THRESHOLD
+) -> tuple[int, int, list[bytearray]]:
+    min_x, min_y = width, height
+    max_x, max_y = -1, -1
+    for y in range(height):
+        row = rows[y]
+        for x in range(width):
+            if row[x * 4 + 3] >= threshold:
+                if x < min_x:
+                    min_x = x
+                if y < min_y:
+                    min_y = y
+                if x > max_x:
+                    max_x = x
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x or max_y < min_y:
+        return width, height, rows
+    out_w = max_x - min_x + 1
+    out_h = max_y - min_y + 1
+    x_start = min_x * 4
+    x_end = (max_x + 1) * 4
+    trimmed = [bytearray(rows[y][x_start:x_end]) for y in range(min_y, max_y + 1)]
+    return out_w, out_h, trimmed
+
+
+def fit_square(width: int, height: int, rows: list[bytearray], size: int) -> list[bytearray]:
+    if width >= height:
+        dst_w = size
+        dst_h = max(1, min(size, round(size * height / width)))
+    else:
+        dst_h = size
+        dst_w = max(1, min(size, round(size * width / height)))
+    resized = resize_pixels(width, height, rows, dst_w, dst_h)
+    canvas = [bytearray(size * 4) for _ in range(size)]
+    offset_x = (size - dst_w) // 2
+    offset_y = (size - dst_h) // 2
+    row_bytes = dst_w * 4
+    dst_start = offset_x * 4
+    for y in range(dst_h):
+        canvas[offset_y + y][dst_start : dst_start + row_bytes] = resized[y]
+    return canvas
+
+
 # --- Icon statistics (readability verification) ---
 
 
@@ -216,29 +265,46 @@ def contrast_score(rows: list[bytearray], width: int, height: int) -> float:
     return (luma_max - luma_min) + spread_max
 
 
-# --- .ico writing (classic BMP entries) ---
+# --- .ico writing (spec-compliant 32-bit BGRA BMP entries + AND mask) ---
 
 
 def _bmp_entry(size: int, rows: list[bytearray]) -> bytes:
-    # biHeight is negative so BITMAPINFOHEADER implies bottom-up rows.
+    and_stride = ((size + 31) // 32) * 4
+    xor_size = size * size * 4
+    and_size = and_stride * size
+    # ICO BMP entries use positive biHeight = 2 * size (XOR + AND masks),
+    # bottom-up rows, and BGRA channel order.
     header = struct.pack(
         "<IiiHHIIiiII",
         40,
         size,
-        -size,
+        size * 2,
         1,
         32,
         0,
-        size * size * 4,
+        xor_size + and_size,
         0,
         0,
         0,
         0,
     )
-    pixels = bytearray()
-    for row in reversed(rows):
-        pixels.extend(row)
-    return header + pixels
+    xor_pixels = bytearray(xor_size)
+    and_mask = bytearray(and_size)
+    write_pos = 0
+    for y in range(size - 1, -1, -1):
+        row = rows[y]
+        and_row_off = (size - 1 - y) * and_stride
+        for x in range(size):
+            src = x * 4
+            r, g, b, a = row[src], row[src + 1], row[src + 2], row[src + 3]
+            xor_pixels[write_pos] = b
+            xor_pixels[write_pos + 1] = g
+            xor_pixels[write_pos + 2] = r
+            xor_pixels[write_pos + 3] = a
+            write_pos += 4
+            if a == 0:
+                and_mask[and_row_off + (x >> 3)] |= 0x80 >> (x & 7)
+    return header + bytes(xor_pixels) + bytes(and_mask)
 
 
 def write_ico(path: str, rows_by_size: dict[int, list[bytearray]]) -> None:
@@ -297,9 +363,12 @@ def main(argv: list[str]) -> int:
     out_dir = os.path.join(repo, "assets", "packaging")
     os.makedirs(out_dir, exist_ok=True)
 
+    trim_w, trim_h, trim_rows = trim_transparent_padding(chosen[1], chosen[2], chosen[3])
+    print(f"trimmed transparent padding: {chosen[1]}x{chosen[2]} -> {trim_w}x{trim_h}")
+
     rows_by_size: dict[int, list[bytearray]] = {}
     for size in sorted(set(ICO_SIZES) | set(LINUX_SIZES)):
-        rows_by_size[size] = resize_pixels(chosen[1], chosen[2], chosen[3], size, size)
+        rows_by_size[size] = fit_square(trim_w, trim_h, trim_rows, size)
 
     ico_path = os.path.join(out_dir, "albatross.ico")
     write_ico(ico_path, rows_by_size)
