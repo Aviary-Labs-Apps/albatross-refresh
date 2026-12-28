@@ -4,57 +4,109 @@ import { Theme } from "./theme.slint";
 import { Switch, ComboBox } from "std-widgets.slint";
 
 // Card: a rounded surface with a subtle border (radius 10px).
-export component Card {
-    Rectangle {
-        background: Theme.bg_surface;
-        border-width: 1px;
-        border-color: Theme.border_subtle;
-    }
+export component Card inherits Rectangle {
+    background: Theme.bg_surface;
+    border-width: 1px;
+    border-color: Theme.border_subtle;
+    border-radius: 10px;
+}
+
+// SectionHeader: compact uppercase label for card sections.
+export component SectionHeader inherits Text {
+    in property <string> label: "";
+    text: root.label;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.7px;
+    color: Theme.text_secondary;
 }
 
 // ToggleSwitch: wraps the standard Switch; `checked` mirrors the host value.
 export component ToggleSwitch {
     in-out property <bool> checked: false;
     in property <string> label: "";
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
     Switch {
+        width: 100%;
         checked <=> root.checked;
         text: root.label;
+        enabled: root.enabled;
+        toggled => {
+            root.toggled(self.checked);
+        }
     }
 }
 
-// StatusBadge: a pill with the given text and background.
-export component StatusBadge {
-    in property <color> background: Theme.accent_primary;
+// StatusBadge: a pill displaying status text over a semantic background.
+export component StatusBadge inherits Rectangle {
     in property <string> text: "";
+    in property <color> text-color: Theme.on_accent;
+    background: Theme.accent_primary;
+    border-radius: 999px;
+    vertical-stretch: 0;
+
     HorizontalLayout {
-        Rectangle {
-            background: root.background;
-        }
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        alignment: center;
+
         Text {
             text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.text-color;
+            vertical-alignment: center;
         }
     }
 }
 
-// HzSelect: a ComboBox whose model is a list of rate strings.
+// HzSelect: a ComboBox whose model is a list of refresh-rate strings.
 export component HzSelect {
     in property <[string]> model: [];
     in-out property <string> current-value: "";
+    in property <bool> enabled: true;
+    callback selected(string);
+
     ComboBox {
+        width: 100%;
         model: root.model;
-        current-value: root.current-value;
+        current-value <=> root.current-value;
+        enabled: root.enabled;
+        selected(value) => {
+            root.selected(value);
+        }
     }
 }
 
-// SettingRow: a labeled row (label on the left, control on the right).
-export component SettingRow {
+// SegmentedOption: a clickable theme option inside the appearance selector.
+export component SegmentedOption inherits Rectangle {
     in property <string> label: "";
-    HorizontalLayout {
-        label-text := Text {
-            text: root.label;
-            font-size: 14px;
-            font-weight: 500;
-            color: Theme.text_primary;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: root.active ? Theme.accent_primary : (touch.has-hover ? Theme.bg_elevated : transparent);
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? Theme.on_accent : Theme.text_primary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
         }
     }
 }

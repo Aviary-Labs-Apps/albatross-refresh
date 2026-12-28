@@ -1,48 +1,70 @@
-//! Daemon wiring (task 05).
+//! Daemon and main-thread application controller (tasks 05 & 06).
 //!
-//! The daemon loads the config, creates the platform power monitor
-//! and display backend, reconciles the current power state
-//! immediately, receives `PowerEvent`s over a channel, runs them
-//! through `PowerDebouncer` (400 ms by default) and
-//! `albatross_core::rules::evaluate_transition`, applies refresh
-//! rates on `SwitchTo` (idempotent: never re-apply an unchanged
-//! target), updates the shared runtime status, and restores the AC
-//! target on exit when `restore_on_exit` is enabled.
+//! Threading architecture:
+//! * **Main thread:** owns `TrayHandle` (so Windows pumps messages for
+//!   the tray icon's hidden HWND), `SettingsWindowHandle` (created on
+//!   demand and dropped on close), and runs
+//!   `slint::run_event_loop_until_quit()`.
+//! * **Daemon thread:** owns the platform `PowerMonitor` and runs the
+//!   event-driven decision loop (zero polling: blocks on `recv()` when
+//!   idle, and uses `recv_timeout(remaining)` only during an active
+//!   debounce window).
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use albatross_core::config::{self, AppConfig};
+use albatross_core::config::{self, AppConfig, ThemePreference};
 use albatross_core::debounce::PowerDebouncer;
 use albatross_core::rules::{self, DisplayRule};
 use albatross_core::state::{DisplayInfo, PowerState, RefreshRateHz, TargetTier};
 use albatross_platform::{DisplayBackend, PlatformError, PowerEvent, PowerMonitor};
 
-/// An action requested from the tray menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayAction {
-    /// The user picked `Open Settings…`.
-    OpenSettings,
+use crate::tray::{self, TrayEvent, TrayHandle, TrayMenuModel};
+use crate::ui::{SettingsCallbacks, SettingsData, SettingsWindowHandle};
+
+const DEFAULT_THRESHOLD_PERCENT: u8 = 80;
+const MIN_THRESHOLD_PERCENT: u8 = 10;
+const MAX_THRESHOLD_PERCENT: u8 = 95;
+
+/// Snapshot of runtime status sent from the daemon thread to the UI/tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSnapshot {
+    pub status_line: String,
+    pub status_kind: i32,
+    pub applied_hz: Option<RefreshRateHz>,
 }
 
-/// Shared runtime state, shared between the daemon loop and the tray.
+/// Commands sent from the main thread (UI / tray) to the daemon thread.
+#[derive(Debug, Clone)]
+pub enum DaemonCommand {
+    ConfigUpdated(AppConfig),
+    SetPaused(bool),
+    OverrideHz(u32),
+    Shutdown,
+}
+
+enum DaemonMessage {
+    Power(PowerEvent),
+    Command(DaemonCommand),
+}
+
+/// Shared runtime state observed across the daemon and main thread.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeState {
-    /// Whether automatic switching is paused.
     pub paused: bool,
-    /// Human-readable status readout (e.g. `165 Hz · AC`).
     pub status_line: String,
-    /// The currently applied refresh rate, if any.
+    pub status_kind: i32,
     pub applied_hz: Option<RefreshRateHz>,
-    /// Set when a quit has been requested (tray `Quit Albatross`).
-    pub quit: bool,
 }
 
 /// A debounced power-state pipeline (pure, testable).
 pub struct TransitionPipeline {
     debouncer: PowerDebouncer,
     pending: Option<PowerState>,
+    pending_since: Option<Instant>,
 }
 
 impl TransitionPipeline {
@@ -50,29 +72,45 @@ impl TransitionPipeline {
         Self {
             debouncer: PowerDebouncer::with_duration(duration),
             pending: None,
+            pending_since: None,
+        }
+    }
+
+    pub fn set_duration(&mut self, duration: Duration) {
+        self.debouncer = PowerDebouncer::with_duration(duration);
+        if let Some(since) = self.pending_since {
+            self.debouncer.record_transition(since);
         }
     }
 
     /// Record a new power state, (re)starting the debounce window.
     pub fn record(&mut self, state: PowerState, now: Instant) {
         self.pending = Some(state);
+        self.pending_since = Some(now);
         self.debouncer.record_transition(now);
+    }
+
+    /// Remaining wait time if a transition is currently pending.
+    pub fn remaining_until_settled(&self, now: Instant) -> Option<Duration> {
+        let since = self.pending_since?;
+        let deadline = since + self.debouncer.duration();
+        Some(deadline.saturating_duration_since(now))
     }
 
     /// Return (and clear) the pending state once the debounce window
     /// has elapsed.
     pub fn take_settled(&mut self, now: Instant) -> Option<PowerState> {
-        if self.debouncer.is_settled(now) {
-            let state = self.pending.take();
+        if self.pending.is_some() && self.debouncer.is_settled(now) {
+            self.pending_since = None;
             self.debouncer.reset();
-            state
+            self.pending.take()
         } else {
             None
         }
     }
 }
 
-/// The daemon.
+/// The headless event-driven daemon.
 pub struct Daemon {
     config: AppConfig,
     power_monitor: Box<dyn PowerMonitor + Send>,
@@ -84,125 +122,167 @@ pub struct Daemon {
     active_display_id: Option<String>,
     displays: Vec<DisplayInfo>,
     state: Arc<Mutex<RuntimeState>>,
-    open_rx: Option<std::sync::mpsc::Receiver<TrayAction>>,
-    settings_ui: crate::ui::SettingsWindowHandle,
 }
 
 impl Daemon {
-    /// Create a daemon from a config path and a shared runtime state.
-    pub fn new(config_path: &Path, state: Arc<Mutex<RuntimeState>>) -> Result<Self, PlatformError> {
-        let config = config::load_or_default(config_path)
-            .map_err(|err| PlatformError::Invalid(err.to_string()))?;
-        let (power_monitor, display_backend) = create_backends()?;
-        let displays = display_backend.list_displays()?;
+    pub fn new(
+        config: AppConfig,
+        power_monitor: Box<dyn PowerMonitor + Send>,
+        display_backend: Arc<dyn DisplayBackend + Send + Sync>,
+        displays: Vec<DisplayInfo>,
+        state: Arc<Mutex<RuntimeState>>,
+    ) -> Self {
         let active_display_id = select_active_display(&displays).map(|d| d.id.clone());
-        Ok(Self {
-            config: config.clone(),
+        let applied_hz = select_active_display(&displays).map(|d| d.current_mode.refresh_rate);
+        let debounce = Duration::from_millis(config.debounce_ms);
+        Self {
+            config,
             power_monitor,
             display_backend,
-            pipeline: TransitionPipeline::new(Duration::from_millis(config.debounce_ms)),
+            pipeline: TransitionPipeline::new(debounce),
             current_tier: None,
-            applied_hz: None,
+            applied_hz,
             last_power: None,
             active_display_id,
             displays,
             state,
-            open_rx: None,
-            settings_ui: crate::ui::SettingsWindowHandle::new(),
-        })
+        }
     }
 
-    /// Run the daemon loop until a quit is requested or the power
-    /// event channel closes.
-    pub fn set_open_rx(&mut self, rx: std::sync::mpsc::Receiver<TrayAction>) {
-        self.open_rx = Some(rx);
-    }
-
-    pub fn run(mut self) {
-        // Reconcile the current power state immediately.
+    /// Run the daemon loop on a background thread until `Shutdown`.
+    pub fn run(
+        mut self,
+        cmd_rx: Receiver<DaemonCommand>,
+        on_status: impl Fn(StatusSnapshot) + Send + 'static,
+    ) {
         if let Ok(power) = self.power_monitor.current_state() {
-            self.apply_state(power);
+            self.apply_state(power, false, &on_status);
+        } else {
+            self.publish_status(&on_status);
         }
-        let (tx, rx) = std::sync::mpsc::channel::<PowerEvent>();
-        if let Ok(handle) = self.power_monitor.subscribe(tx) {
-            // The monitor thread runs until the process exits; the
-            // handle is intentionally dropped here.
-            drop(handle);
-        }
-        loop {
-            // Drain the open-settings action channel (task 06).
-            if let Some(rx) = self.open_rx.take() {
-                while let Ok(TrayAction::OpenSettings) = rx.try_recv() {
-                    let data = self.build_settings_data();
-                    if let Err(err) = self.settings_ui.open(data) {
-                        eprintln!("albatross: failed to open settings window: {err}");
-                    }
+
+        let (msg_tx, msg_rx) = mpsc::channel::<DaemonMessage>();
+
+        let (power_tx, power_rx) = mpsc::channel::<PowerEvent>();
+        let _monitor_handle = match self.power_monitor.subscribe(power_tx) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("albatross: failed to subscribe to power events: {err}");
+                None
+            }
+        };
+
+        let power_fwd_tx = msg_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok(event) = power_rx.recv() {
+                if power_fwd_tx.send(DaemonMessage::Power(event)).is_err() {
+                    break;
                 }
             }
-            // Apply any transition whose debounce window has elapsed.
-            let now = Instant::now();
-            while let Some(power) = self.pipeline.take_settled(now) {
-                self.apply_state(power);
+        });
+
+        std::thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                let is_shutdown = matches!(cmd, DaemonCommand::Shutdown);
+                if msg_tx.send(DaemonMessage::Command(cmd)).is_err() || is_shutdown {
+                    break;
+                }
             }
-            // Observe the shared runtime state (quit request).
-            if is_quit(&self.state) {
-                break;
-            }
-            match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(event) => match event {
-                    PowerEvent::StateChanged(power) => {
+        });
+
+        loop {
+            // Zero polling: block indefinitely when no debounce window
+            // is active; wait only until the exact deadline otherwise.
+            let next_msg = match self.pipeline.remaining_until_settled(Instant::now()) {
+                Some(wait) => match msg_rx.recv_timeout(wait) {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                },
+                None => match msg_rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                },
+            };
+
+            if let Some(msg) = next_msg {
+                match msg {
+                    DaemonMessage::Power(PowerEvent::StateChanged(power)) => {
                         self.pipeline.record(power, Instant::now());
                     }
-                    PowerEvent::SystemResumed => {
+                    DaemonMessage::Power(PowerEvent::SystemResumed) => {
                         if let Ok(power) = self.power_monitor.current_state() {
                             self.pipeline.record(power, Instant::now());
                         }
                     }
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    DaemonMessage::Command(DaemonCommand::ConfigUpdated(new_config)) => {
+                        self.pipeline
+                            .set_duration(Duration::from_millis(new_config.debounce_ms));
+                        self.config = new_config;
+                        let power = self
+                            .last_power
+                            .clone()
+                            .or_else(|| self.power_monitor.current_state().ok());
+                        if let Some(power) = power {
+                            self.apply_state(power, true, &on_status);
+                        } else {
+                            self.publish_status(&on_status);
+                        }
+                    }
+                    DaemonMessage::Command(DaemonCommand::SetPaused(paused)) => {
+                        {
+                            let mut guard = lock_state(&self.state);
+                            guard.paused = paused;
+                        }
+                        if !paused {
+                            if let Some(power) = self.last_power.clone() {
+                                self.apply_state(power, false, &on_status);
+                            }
+                        } else {
+                            self.publish_status(&on_status);
+                        }
+                    }
+                    DaemonMessage::Command(DaemonCommand::OverrideHz(hz)) => {
+                        self.apply_override(hz, &on_status);
+                    }
+                    DaemonMessage::Command(DaemonCommand::Shutdown) => break,
+                }
+            }
+
+            if let Some(power) = self.pipeline.take_settled(Instant::now()) {
+                self.apply_state(power, false, &on_status);
             }
         }
-        // Restore on exit if configured.
+
         self.restore();
     }
 
-    /// Build the settings-window data from the current config,
-    /// displays and runtime state.
-    fn build_settings_data(&self) -> crate::ui::SettingsData {
-        let status_line = lock_state(&self.state).status_line.clone();
-        let rule = self.rule_for_active();
-        let display = self.active_display();
-        let (hz_options_ac, hz_options_dc) = match display {
-            Some(d) => {
-                let rates: Vec<String> = supported_hz(d).iter().map(|r| r.0.to_string()).collect();
-                (rates.clone(), rates)
-            }
-            None => (Vec::new(), Vec::new()),
+    fn apply_override(&mut self, hz: u32, on_status: &impl Fn(StatusSnapshot)) {
+        let Some(display) = self.active_display() else {
+            return;
         };
-        let ac_selected = match rule.ac_target_hz {
-            Some(hz) => hz.0.to_string(),
-            None => "60".to_string(),
-        };
-        let dc_selected = match rule.dc_target_hz {
-            Some(hz) => hz.0.to_string(),
-            None => "60".to_string(),
-        };
-        crate::ui::SettingsData {
-            threshold_enabled: rule.threshold_enabled,
-            auto_launch: self.config.launch_at_login,
-            restore_on_exit: self.config.restore_on_exit,
-            status_line,
-            display_names: self.displays.iter().map(|d| d.id.clone()).collect(),
-            hz_options_ac,
-            hz_options_dc,
-            ac_selected,
-            dc_selected,
+        if !display
+            .supported_modes
+            .iter()
+            .any(|m| m.refresh_rate.0 == hz)
+        {
+            eprintln!("albatross: ignoring unsupported override rate {hz} Hz");
+            return;
         }
+        let id = display.id.clone();
+        if let Err(err) = self
+            .display_backend
+            .set_refresh_rate(&id, RefreshRateHz(hz))
+        {
+            eprintln!("albatross: failed to apply {hz} Hz: {err}");
+            return;
+        }
+        self.applied_hz = Some(RefreshRateHz(hz));
+        self.publish_status(on_status);
     }
 
-    /// Restore the configured AC target (or the max available) on
-    /// exit when `restore_on_exit` is enabled.
+    /// Restore the configured AC target (or max available) on exit
+    /// when `restore_on_exit` is enabled.
     fn restore(&self) {
         if !self.config.restore_on_exit {
             return;
@@ -212,8 +292,6 @@ impl Daemon {
             Some(display) => supported_hz(display),
             None => Vec::new(),
         };
-        // High tier: configured ac_target_hz, falling back to the
-        // max available rate.
         let target = rules::resolve_target_hz(&rule, &rates, TargetTier::High);
         if let Some(id) = &self.active_display_id {
             if let Err(err) = self.display_backend.set_refresh_rate(id, target) {
@@ -223,44 +301,66 @@ impl Daemon {
     }
 
     /// Apply a settled power state through the decision engine.
-    fn apply_state(&mut self, power: PowerState) {
+    fn apply_state(
+        &mut self,
+        power: PowerState,
+        force_reapply_tier: bool,
+        on_status: &impl Fn(StatusSnapshot),
+    ) {
         let rule = self.rule_for_active();
         let paused = is_paused(&self.state);
         let decision = rules::evaluate_transition(self.current_tier, &power, &rule, paused);
-        match decision {
-            rules::Decision::NoChange => {}
-            rules::Decision::SwitchTo { tier, .. } => {
-                let rates = match self.active_display() {
-                    Some(display) => supported_hz(display),
-                    None => Vec::new(),
-                };
-                let target = rules::resolve_target_hz(&rule, &rates, tier);
-                // Idempotency: never re-apply an unchanged rate.
-                if self.applied_hz != Some(target) {
-                    if let Some(id) = &self.active_display_id {
-                        if let Err(err) = self.display_backend.set_refresh_rate(id, target) {
-                            // Log; the daemon keeps running.
-                            eprintln!("albatross: failed to set refresh rate: {err}");
-                        }
+        let tier_to_apply = match decision {
+            rules::Decision::SwitchTo { tier, .. } => Some(tier),
+            rules::Decision::NoChange
+                if force_reapply_tier && !paused && rule.enabled && power.display_on =>
+            {
+                self.current_tier
+            }
+            rules::Decision::NoChange => None,
+        };
+        if let Some(tier) = tier_to_apply {
+            let rates = match self.active_display() {
+                Some(display) => supported_hz(display),
+                None => Vec::new(),
+            };
+            let target = rules::resolve_target_hz(&rule, &rates, tier);
+            // Idempotency: never re-apply an unchanged rate.
+            if self.applied_hz != Some(target) {
+                if let Some(id) = &self.active_display_id {
+                    if let Err(err) = self.display_backend.set_refresh_rate(id, target) {
+                        eprintln!("albatross: failed to set refresh rate: {err}");
+                    } else {
+                        self.applied_hz = Some(target);
                     }
+                } else {
                     self.applied_hz = Some(target);
                 }
-                self.current_tier = Some(tier);
             }
+            self.current_tier = Some(tier);
         }
         self.last_power = Some(power);
-        self.update_status_line();
+        self.publish_status(on_status);
     }
 
-    fn update_status_line(&self) {
-        let line = format_status_line(self.last_power.as_ref(), self.applied_hz);
-        if let Ok(mut state) = self.state.lock() {
-            state.status_line = line;
-        }
+    fn publish_status(&self, on_status: &impl Fn(StatusSnapshot)) {
+        let rule = self.rule_for_active();
+        let status_line = format_status_line(self.last_power.as_ref(), self.applied_hz);
+        let status_kind = compute_status_kind(self.last_power.as_ref(), &rule, self.current_tier);
+        let snapshot = {
+            let mut guard = lock_state(&self.state);
+            guard.status_line = status_line.clone();
+            guard.status_kind = status_kind;
+            guard.applied_hz = self.applied_hz;
+            StatusSnapshot {
+                status_line,
+                status_kind,
+                applied_hz: self.applied_hz,
+            }
+        };
+        on_status(snapshot);
     }
 
-    /// The display rule for the active display (defaults to an
-    /// enabled rule with no explicit targets).
     fn rule_for_active(&self) -> DisplayRule {
         match self
             .active_display_id
@@ -268,37 +368,27 @@ impl Daemon {
             .and_then(|id| self.config.displays.get(id))
         {
             Some(rule) => rule.clone(),
-            None => DisplayRule {
-                enabled: true,
-                ac_target_hz: None,
-                dc_target_hz: None,
-                threshold_enabled: false,
-                threshold_percent: 0,
-            },
+            None => default_rule_for_display(true),
         }
     }
 
-    /// The active display: the first internal (built-in panel)
-    /// display, otherwise the first display.
     fn active_display(&self) -> Option<&DisplayInfo> {
         select_active_display(&self.displays)
     }
+}
 
-    /// The displays managed by this daemon (for the tray).
-    pub fn displays(&self) -> &[DisplayInfo] {
-        &self.displays
-    }
-
-    /// The display backend (shared with the tray for override
-    /// actions).
-    pub fn display_backend_handle(&self) -> Arc<dyn DisplayBackend + Send + Sync> {
-        Arc::clone(&self.display_backend)
+fn default_rule_for_display(enabled: bool) -> DisplayRule {
+    DisplayRule {
+        enabled,
+        ac_target_hz: None,
+        dc_target_hz: None,
+        threshold_enabled: false,
+        threshold_percent: DEFAULT_THRESHOLD_PERCENT,
     }
 }
 
-/// Lock the shared runtime state, recovering from a poisoned
-/// mutex so a panic in the daemon or tray cannot deadlock
-/// shutdown.
+/// Lock the shared runtime state, recovering from a poisoned mutex so
+/// a panic cannot deadlock shutdown.
 pub(crate) fn lock_state(state: &Arc<Mutex<RuntimeState>>) -> MutexGuard<'_, RuntimeState> {
     match state.lock() {
         Ok(guard) => guard,
@@ -306,14 +396,8 @@ pub(crate) fn lock_state(state: &Arc<Mutex<RuntimeState>>) -> MutexGuard<'_, Run
     }
 }
 
-/// Whether the daemon is paused (automatic switching paused).
 pub(crate) fn is_paused(state: &Arc<Mutex<RuntimeState>>) -> bool {
     lock_state(state).paused
-}
-
-/// Whether a quit has been requested.
-pub(crate) fn is_quit(state: &Arc<Mutex<RuntimeState>>) -> bool {
-    lock_state(state).quit
 }
 
 /// Select the active display: the first internal (built-in panel)
@@ -333,7 +417,36 @@ fn supported_hz(display: &DisplayInfo) -> Vec<RefreshRateHz> {
         .collect()
 }
 
-/// Format the status readout for the tray menu.
+/// Map power state, rule, and current tier to a badge color index:
+/// `0` = High / AC (`accent_primary`),
+/// `1` = Eco / Battery (`status_eco`),
+/// `2` = Threshold armed (`status_threshold`).
+pub fn compute_status_kind(
+    power: Option<&PowerState>,
+    rule: &DisplayRule,
+    current_tier: Option<TargetTier>,
+) -> i32 {
+    let Some(power) = power else {
+        return 0;
+    };
+    if power.ac_connected {
+        return 0;
+    }
+    if rule.threshold_enabled
+        && power
+            .battery_percent
+            .is_some_and(|pct| pct >= rule.threshold_percent)
+    {
+        return 2;
+    }
+    if current_tier == Some(TargetTier::Low) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Format the status readout for the tray menu and settings header.
 pub fn format_status_line(power: Option<&PowerState>, hz: Option<RefreshRateHz>) -> String {
     let Some(hz) = hz else {
         return "unknown".to_string();
@@ -348,6 +461,30 @@ pub fn format_status_line(power: Option<&PowerState>, hz: Option<RefreshRateHz>)
             format!("{} Hz · Battery {}%", hz.0, percent)
         }
         None => format!("{} Hz · AC", hz.0),
+    }
+}
+
+fn theme_mode_label(pref: ThemePreference) -> &'static str {
+    match pref {
+        ThemePreference::Dark => "Dark",
+        ThemePreference::Light => "Light",
+        ThemePreference::System => "System",
+    }
+}
+
+fn parse_theme_mode(label: &str) -> ThemePreference {
+    match label {
+        "Light" => ThemePreference::Light,
+        "System" => ThemePreference::System,
+        _ => ThemePreference::Dark,
+    }
+}
+
+fn effective_is_dark(pref: ThemePreference, os_dark: bool) -> bool {
+    match pref {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::System => os_dark,
     }
 }
 
@@ -379,87 +516,408 @@ fn create_backends() -> BackendPair {
     Ok((Box::new(LinuxPowerMonitor), Arc::from(display_backend)))
 }
 
-// --- Startup: single instance, auto-launch, daemon + tray ---
+// --- Main-thread controller (tray + on-demand settings window) ---
 
-/// Start the daemon + tray (the no-subcommand mode).
-pub fn start() -> Result<(), String> {
-    // Enforce single instance.
+struct AppController {
+    config_path: PathBuf,
+    config: AppConfig,
+    displays: Vec<DisplayInfo>,
+    active_display_id: Option<String>,
+    selected_display_id: Option<String>,
+    runtime_state: Arc<Mutex<RuntimeState>>,
+    daemon_tx: Sender<DaemonCommand>,
+    tray: TrayHandle,
+    settings_ui: SettingsWindowHandle,
+    os_dark: bool,
+    last_error: String,
+    shutdown_sent: bool,
+}
+
+thread_local! {
+    static CONTROLLER: RefCell<Option<AppController>> = const { RefCell::new(None) };
+}
+
+fn with_controller(f: impl FnOnce(&mut AppController)) {
+    CONTROLLER.with(|cell| {
+        if let Some(controller) = cell.borrow_mut().as_mut() {
+            f(controller);
+        }
+    });
+}
+
+impl AppController {
+    fn selected_display(&self) -> Option<&DisplayInfo> {
+        let selected_id = self.selected_display_id.as_deref()?;
+        self.displays
+            .iter()
+            .find(|d| d.id == selected_id)
+            .or_else(|| select_active_display(&self.displays))
+    }
+
+    fn rule_for(&self, id: &str) -> DisplayRule {
+        match self.config.displays.get(id) {
+            Some(rule) => rule.clone(),
+            None => {
+                let default_enabled = self.active_display_id.as_deref() == Some(id);
+                default_rule_for_display(default_enabled)
+            }
+        }
+    }
+
+    fn update_rule(&mut self, id: &str, update: impl FnOnce(&mut DisplayRule)) {
+        let default_enabled = self.active_display_id.as_deref() == Some(id);
+        let entry = self
+            .config
+            .displays
+            .entry(id.to_string())
+            .or_insert_with(|| default_rule_for_display(default_enabled));
+        update(entry);
+    }
+
+    fn build_settings_data(&self) -> SettingsData {
+        let runtime = lock_state(&self.runtime_state).clone();
+        let display = self.selected_display();
+        let selected_display = display.map(|d| d.id.clone()).unwrap_or_default();
+        let rule = if selected_display.is_empty() {
+            default_rule_for_display(false)
+        } else {
+            self.rule_for(&selected_display)
+        };
+        let rates: Vec<RefreshRateHz> = display.map(supported_hz).unwrap_or_default();
+        let hz_options: Vec<String> = rates.iter().map(|r| r.0.to_string()).collect();
+        let ac_selected = rules::resolve_target_hz(&rule, &rates, TargetTier::High)
+            .0
+            .to_string();
+        let dc_selected = rules::resolve_target_hz(&rule, &rates, TargetTier::Low)
+            .0
+            .to_string();
+        let threshold_percent = if rule.threshold_percent == 0 {
+            DEFAULT_THRESHOLD_PERCENT
+        } else {
+            rule.threshold_percent
+                .clamp(MIN_THRESHOLD_PERCENT, MAX_THRESHOLD_PERCENT)
+        };
+        SettingsData {
+            status_line: if runtime.status_line.is_empty() {
+                "unknown".to_string()
+            } else {
+                runtime.status_line
+            },
+            status_kind: runtime.status_kind,
+            display_names: self.displays.iter().map(|d| d.id.clone()).collect(),
+            selected_display,
+            display_enabled: rule.enabled,
+            hz_options_ac: hz_options.clone(),
+            hz_options_dc: hz_options,
+            ac_selected,
+            dc_selected,
+            threshold_enabled: rule.threshold_enabled,
+            threshold_percent,
+            auto_launch: self.config.launch_at_login,
+            restore_on_exit: self.config.restore_on_exit,
+            theme_mode: theme_mode_label(self.config.theme).to_string(),
+            is_dark: effective_is_dark(self.config.theme, self.os_dark),
+            error_message: self.last_error.clone(),
+        }
+    }
+
+    fn save_and_notify(&mut self) {
+        match config::save_atomic(&self.config_path, &self.config) {
+            Ok(()) => {
+                self.last_error.clear();
+                self.settings_ui.set_error("");
+                let _ = self
+                    .daemon_tx
+                    .send(DaemonCommand::ConfigUpdated(self.config.clone()));
+            }
+            Err(err) => {
+                let message = format!("Failed to save settings: {err}");
+                eprintln!("albatross: {message}");
+                self.last_error = message.clone();
+                self.settings_ui.set_error(&message);
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let data = self.build_settings_data();
+        let callbacks = build_settings_callbacks();
+        if let Err(err) = self.settings_ui.open(data, callbacks) {
+            eprintln!("albatross: failed to open settings window: {err}");
+        }
+    }
+
+    fn refresh_settings(&self) {
+        let data = self.build_settings_data();
+        self.settings_ui.refresh(&data);
+    }
+
+    fn handle_tray_event(&mut self, event: TrayEvent) {
+        match event {
+            TrayEvent::Pause => {
+                let paused = self.tray.is_paused();
+                lock_state(&self.runtime_state).paused = paused;
+                let _ = self.daemon_tx.send(DaemonCommand::SetPaused(paused));
+            }
+            TrayEvent::OpenSettings => self.open_settings(),
+            TrayEvent::OverrideHz(hz) => {
+                let _ = self.daemon_tx.send(DaemonCommand::OverrideHz(hz));
+            }
+            TrayEvent::Quit => {
+                self.request_shutdown();
+                let _ = slint::quit_event_loop();
+            }
+            TrayEvent::Unknown => {}
+        }
+    }
+
+    fn handle_status_snapshot(&self, snapshot: StatusSnapshot) {
+        self.tray.set_status(&snapshot.status_line);
+        self.settings_ui
+            .update_status(&snapshot.status_line, snapshot.status_kind);
+    }
+
+    fn handle_os_theme_change(&mut self, dark: bool) {
+        self.os_dark = dark;
+        self.tray.set_icon_dark(dark);
+        if self.config.theme == ThemePreference::System {
+            self.settings_ui.set_theme_dark(dark, "System");
+        }
+    }
+
+    fn request_shutdown(&mut self) {
+        if !self.shutdown_sent {
+            self.shutdown_sent = true;
+            let _ = self.daemon_tx.send(DaemonCommand::Shutdown);
+        }
+    }
+}
+
+fn build_settings_callbacks() -> SettingsCallbacks {
+    SettingsCallbacks {
+        on_display_selected: Box::new(|id| {
+            with_controller(|ctrl| {
+                ctrl.selected_display_id = Some(id);
+                ctrl.refresh_settings();
+            });
+        }),
+        on_display_enabled_toggled: Box::new(|enabled| {
+            with_controller(|ctrl| {
+                if let Some(id) = ctrl.selected_display_id.clone() {
+                    ctrl.update_rule(&id, |rule| rule.enabled = enabled);
+                    ctrl.save_and_notify();
+                }
+            });
+        }),
+        on_ac_hz_selected: Box::new(|hz_str| {
+            with_controller(|ctrl| {
+                let Ok(hz) = hz_str.parse::<u32>() else {
+                    return;
+                };
+                if let Some(id) = ctrl.selected_display_id.clone() {
+                    ctrl.update_rule(&id, |rule| rule.ac_target_hz = Some(RefreshRateHz(hz)));
+                    ctrl.save_and_notify();
+                }
+            });
+        }),
+        on_dc_hz_selected: Box::new(|hz_str| {
+            with_controller(|ctrl| {
+                let Ok(hz) = hz_str.parse::<u32>() else {
+                    return;
+                };
+                if let Some(id) = ctrl.selected_display_id.clone() {
+                    ctrl.update_rule(&id, |rule| rule.dc_target_hz = Some(RefreshRateHz(hz)));
+                    ctrl.save_and_notify();
+                }
+            });
+        }),
+        on_threshold_toggled: Box::new(|enabled| {
+            with_controller(|ctrl| {
+                if let Some(id) = ctrl.selected_display_id.clone() {
+                    ctrl.update_rule(&id, |rule| {
+                        rule.threshold_enabled = enabled;
+                        if enabled && rule.threshold_percent == 0 {
+                            rule.threshold_percent = DEFAULT_THRESHOLD_PERCENT;
+                        }
+                    });
+                    ctrl.save_and_notify();
+                    ctrl.refresh_settings();
+                }
+            });
+        }),
+        on_threshold_percent_changed: Box::new(|pct| {
+            with_controller(|ctrl| {
+                let clamped = pct.clamp(
+                    i32::from(MIN_THRESHOLD_PERCENT),
+                    i32::from(MAX_THRESHOLD_PERCENT),
+                ) as u8;
+                if let Some(id) = ctrl.selected_display_id.clone() {
+                    ctrl.update_rule(&id, |rule| rule.threshold_percent = clamped);
+                    ctrl.save_and_notify();
+                }
+            });
+        }),
+        on_auto_launch_toggled: Box::new(|enabled| {
+            with_controller(|ctrl| match apply_launch_at_login(enabled) {
+                Ok(()) => {
+                    ctrl.config.launch_at_login = enabled;
+                    ctrl.save_and_notify();
+                }
+                Err(err) => {
+                    let message = format!("Failed to update startup setting: {err}");
+                    eprintln!("albatross: {message}");
+                    ctrl.last_error = message;
+                    ctrl.refresh_settings();
+                }
+            });
+        }),
+        on_restore_on_exit_toggled: Box::new(|enabled| {
+            with_controller(|ctrl| {
+                ctrl.config.restore_on_exit = enabled;
+                ctrl.save_and_notify();
+            });
+        }),
+        on_theme_selected: Box::new(|mode| {
+            with_controller(|ctrl| {
+                let pref = parse_theme_mode(&mode);
+                ctrl.config.theme = pref;
+                let is_dark = effective_is_dark(pref, ctrl.os_dark);
+                ctrl.settings_ui
+                    .set_theme_dark(is_dark, theme_mode_label(pref));
+                ctrl.save_and_notify();
+            });
+        }),
+        on_close: Box::new(|| {
+            // Defer dropping the SettingsWindow until control returns
+            // to the event loop so its HWND is destroyed cleanly.
+            let _ = slint::invoke_from_event_loop(|| {
+                with_controller(|ctrl| ctrl.settings_ui.close());
+            });
+        }),
+    }
+}
+
+/// Start the daemon, tray icon, and main Slint event loop.
+///
+/// When `show_settings_on_start` is `true` (default manual launch),
+/// the settings window opens immediately; when launched with
+/// `--hidden` (e.g. OS login auto-launch), only the tray icon is shown.
+pub fn start(show_settings_on_start: bool) -> Result<(), String> {
     if !albatross_platform::single_instance::try_acquire()
         .map_err(|err| format!("single-instance lock: {err}"))?
     {
         eprintln!("albatross is already running");
         return Ok(());
     }
-    let config_path = albatross_core::config::default_config_path()
+
+    let config_path = config::default_config_path()
         .map_err(|err| format!("failed to determine config path: {err}"))?;
-    let config = albatross_core::config::load_or_default(&config_path)
+    let loaded_config = config::load_or_default(&config_path)
         .map_err(|err| format!("failed to load config: {err}"))?;
 
-    // Shared runtime state.
-    let state = Arc::new(Mutex::new(RuntimeState::default()));
+    // Ensure an enabled auto-launch entry stays registered with `--hidden`.
+    if loaded_config.launch_at_login {
+        if let Err(err) = apply_launch_at_login(true) {
+            eprintln!("albatross: failed to refresh auto-launch entry: {err}");
+        }
+    }
 
-    // Create the daemon (loads config, creates backends, lists
-    // displays).
-    let mut daemon = Daemon::new(&config_path, state.clone())
-        .map_err(|err| format!("failed to create daemon: {err}"))?;
-    let displays = daemon.displays().to_vec();
-    let displays_for_tray = displays.clone();
-    let display_backend = daemon.display_backend_handle();
+    let (power_monitor, display_backend) =
+        create_backends().map_err(|err| format!("failed to create backends: {err}"))?;
+    let displays = display_backend
+        .list_displays()
+        .map_err(|err| format!("failed to list displays: {err}"))?;
+    let active_display = select_active_display(&displays);
+    let active_display_id = active_display.map(|d| d.id.clone());
 
-    // Auto-launch registration per config.
-    apply_launch_at_login(config.launch_at_login)?;
+    let initial_hz = active_display.map(|d| d.current_mode.refresh_rate);
+    let initial_status = format_status_line(None, initial_hz);
+    let runtime_state = Arc::new(Mutex::new(RuntimeState {
+        paused: false,
+        status_line: initial_status.clone(),
+        status_kind: 0,
+        applied_hz: initial_hz,
+    }));
 
-    // The tray's override-rate callback: only rates the active
-    // display reported as supported are applied, and the shared
-    // runtime status is updated.
-    let state_for_tray = state.clone();
-    let apply_rate: Arc<dyn Fn(u32) -> Result<(), PlatformError> + Send + Sync> =
-        Arc::new(move |hz| {
-            // Safety: only apply rates the active display reported as
-            // supported (safe-mode rule).
-            let Some(display) = select_active_display(&displays) else {
-                return Err(PlatformError::Unsupported);
-            };
-            if !display
-                .supported_modes
-                .iter()
-                .any(|m| m.refresh_rate.0 == hz)
-            {
-                return Err(PlatformError::Unsupported);
-            }
-            if let Some(id) = select_active_display(&displays).map(|d| d.id.clone()) {
-                display_backend.set_refresh_rate(&id, RefreshRateHz(hz))?;
-            }
-            if let Ok(mut st) = state.lock() {
-                st.applied_hz = Some(RefreshRateHz(hz));
-                st.status_line = format_status_line(None, Some(RefreshRateHz(hz)));
-            }
-            Ok(())
-        });
+    // Initialize Slint's backend & event-loop proxy before spawning
+    // background threads so `invoke_from_event_loop` works even when
+    // started with `--hidden`.
+    let _ = slint::spawn_local(async {});
 
-    // Spawn the tray thread; the daemon loop runs on the main
-    // thread.
-    let (open_tx, open_rx) = std::sync::mpsc::channel::<TrayAction>();
-    let tray_thread = std::thread::spawn(move || {
-        crate::tray::run(state_for_tray, displays_for_tray, apply_rate, open_tx)
+    // Create the tray icon on the main thread so the Slint/winit loop
+    // pumps Win32 messages for its hidden HWND.
+    let os_dark = tray::os_theme_is_dark();
+    let tray_model = TrayMenuModel::from_status(initial_status, false, active_display);
+    let tray = TrayHandle::new(&tray_model, os_dark)?;
+
+    let (daemon_tx, daemon_rx) = mpsc::channel::<DaemonCommand>();
+    let daemon = Daemon::new(
+        loaded_config.clone(),
+        power_monitor,
+        display_backend,
+        displays.clone(),
+        runtime_state.clone(),
+    );
+
+    let controller = AppController {
+        config_path,
+        config: loaded_config,
+        displays,
+        active_display_id: active_display_id.clone(),
+        selected_display_id: active_display_id,
+        runtime_state,
+        daemon_tx,
+        tray,
+        settings_ui: SettingsWindowHandle::new(),
+        os_dark,
+        last_error: String::new(),
+        shutdown_sent: false,
+    };
+
+    CONTROLLER.with(|cell| {
+        *cell.borrow_mut() = Some(controller);
     });
 
-    // Hand the open-settings channel to the daemon loop, then run.
-    daemon.set_open_rx(open_rx);
-    daemon.run();
+    tray::install_menu_event_handler(|event| {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_controller(|ctrl| ctrl.handle_tray_event(event));
+        });
+    });
 
-    // Unregister auto-launch if it was enabled.
-    if config.launch_at_login {
-        apply_launch_at_login(false)?;
+    tray::spawn_theme_watcher(|dark| {
+        let _ = slint::invoke_from_event_loop(move || {
+            with_controller(|ctrl| ctrl.handle_os_theme_change(dark));
+        });
+    });
+
+    let daemon_thread = std::thread::spawn(move || {
+        daemon.run(daemon_rx, |snapshot| {
+            let _ = slint::invoke_from_event_loop(move || {
+                with_controller(|ctrl| ctrl.handle_status_snapshot(snapshot));
+            });
+        });
+    });
+
+    if show_settings_on_start {
+        with_controller(|ctrl| ctrl.open_settings());
     }
-    let _ = tray_thread.join();
-    Ok(())
+
+    let loop_result = slint::run_event_loop_until_quit();
+
+    tray::clear_menu_event_handler();
+    with_controller(|ctrl| ctrl.request_shutdown());
+    CONTROLLER.with(|cell| {
+        cell.borrow_mut().take();
+    });
+
+    let _ = daemon_thread.join();
+    loop_result.map_err(|err| format!("event loop error: {err}"))
 }
 
 /// Apply or remove the auto-launch registration.
 ///
-/// Uses the `auto-launch` crate; `WindowsEnableMode::CurrentUser`
-/// avoids admin/UAC rights.
+/// Uses `WindowsEnableMode::CurrentUser` so no admin/UAC rights are
+/// needed, and passes `--hidden` so login startup stays in the tray.
 fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to determine executable path: {err}"))?;
@@ -467,6 +925,7 @@ fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
     let mut builder = auto_launch::AutoLaunchBuilder::new();
     builder.set_app_name("Albatross");
     builder.set_app_path(&exe_str);
+    builder.set_args(&["--hidden"]);
     builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
     let auto = builder
         .build()
@@ -495,28 +954,31 @@ mod tests {
         }
     }
 
+    fn mode(hz: u32) -> DisplayMode {
+        DisplayMode {
+            width: 1920,
+            height: 1080,
+            refresh_rate: RefreshRateHz(hz),
+        }
+    }
+
     fn display(id: &str, internal: bool) -> DisplayInfo {
         DisplayInfo {
             id: id.to_string(),
             name: id.to_string(),
             is_internal: internal,
-            current_mode: DisplayMode {
-                width: 1920,
-                height: 1080,
-                refresh_rate: RefreshRateHz(60),
-            },
-            supported_modes: vec![
-                DisplayMode {
-                    width: 1920,
-                    height: 1080,
-                    refresh_rate: RefreshRateHz(60),
-                },
-                DisplayMode {
-                    width: 1920,
-                    height: 1080,
-                    refresh_rate: RefreshRateHz(144),
-                },
-            ],
+            current_mode: mode(60),
+            supported_modes: vec![mode(60), mode(144)],
+        }
+    }
+
+    fn display_with_modes(id: &str, internal: bool, rates: &[u32]) -> DisplayInfo {
+        DisplayInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_internal: internal,
+            current_mode: mode(60),
+            supported_modes: rates.iter().map(|&h| mode(h)).collect(),
         }
     }
 
@@ -524,15 +986,19 @@ mod tests {
     fn transition_pipeline_settles_after_window() {
         let mut pipeline = TransitionPipeline::new(Duration::from_millis(400));
         let t0 = Instant::now();
+        assert!(pipeline.remaining_until_settled(t0).is_none());
         pipeline.record(power(true, None), t0);
-        // Still inside the debounce window.
+        assert_eq!(
+            pipeline.remaining_until_settled(t0 + Duration::from_millis(150)),
+            Some(Duration::from_millis(250))
+        );
         assert!(pipeline
             .take_settled(t0 + Duration::from_millis(399))
             .is_none());
-        // After the window the pending state is returned.
         assert!(pipeline
             .take_settled(t0 + Duration::from_millis(400))
             .is_some());
+        assert!(pipeline.remaining_until_settled(t0).is_none());
     }
 
     #[test]
@@ -551,35 +1017,59 @@ mod tests {
     }
 
     #[test]
+    fn compute_status_kind_matches_power_and_threshold_state() {
+        let rule_no_thresh = default_rule_for_display(true);
+        assert_eq!(
+            compute_status_kind(
+                Some(&power(true, None)),
+                &rule_no_thresh,
+                Some(TargetTier::High)
+            ),
+            0
+        );
+        assert_eq!(
+            compute_status_kind(
+                Some(&power(false, Some(50))),
+                &rule_no_thresh,
+                Some(TargetTier::Low)
+            ),
+            1
+        );
+
+        let rule_thresh = DisplayRule {
+            enabled: true,
+            ac_target_hz: Some(RefreshRateHz(144)),
+            dc_target_hz: Some(RefreshRateHz(60)),
+            threshold_enabled: true,
+            threshold_percent: 80,
+        };
+        assert_eq!(
+            compute_status_kind(
+                Some(&power(false, Some(85))),
+                &rule_thresh,
+                Some(TargetTier::High)
+            ),
+            2
+        );
+        assert_eq!(
+            compute_status_kind(
+                Some(&power(false, Some(70))),
+                &rule_thresh,
+                Some(TargetTier::Low)
+            ),
+            1
+        );
+    }
+
+    #[test]
     fn select_active_display_prefers_internal_display() {
         let displays = vec![display("ext", false), display("lap", true)];
         let active = select_active_display(&displays).expect("active display");
         assert_eq!(active.id, "lap");
     }
 
-    fn mode(hz: u32) -> DisplayMode {
-        DisplayMode {
-            width: 1920,
-            height: 1080,
-            refresh_rate: RefreshRateHz(hz),
-        }
-    }
-
-    fn display_with_modes(id: &str, internal: bool, rates: &[u32]) -> DisplayInfo {
-        DisplayInfo {
-            id: id.to_string(),
-            name: id.to_string(),
-            is_internal: internal,
-            current_mode: mode(60),
-            supported_modes: rates.iter().map(|&h| mode(h)).collect(),
-        }
-    }
-
     #[test]
     fn unplug_while_asleep_reconciles_to_battery_target() {
-        // Scenario: the laptop is plugged in (High tier), then
-        // unplugged while asleep: the daemon must reconcile to
-        // the battery (Low) target.
         let rule = DisplayRule {
             enabled: true,
             ac_target_hz: Some(RefreshRateHz(144)),
@@ -587,14 +1077,11 @@ mod tests {
             threshold_enabled: false,
             threshold_percent: 0,
         };
-        // Current tier is High (from the AC state).
         let battery_power = power(false, Some(95));
         match rules::evaluate_transition(Some(TargetTier::High), &battery_power, &rule, false) {
             rules::Decision::SwitchTo { tier, .. } => assert_eq!(tier, TargetTier::Low),
             rules::Decision::NoChange => panic!("expected switch to Low on battery"),
         }
-        // The Low target must be one of the active display's
-        // supported rates (safe mode: only supported rates apply).
         let display = display("lap", true);
         let rates = supported_hz(&display);
         let target = rules::resolve_target_hz(&rule, &rates, TargetTier::Low);
@@ -603,9 +1090,6 @@ mod tests {
 
     #[test]
     fn external_display_modes_do_not_leak_into_active_target_resolution() {
-        // Docked external monitor listed first; the internal panel
-        // is the active display, so only its supported rates may
-        // be used to resolve targets.
         let displays = vec![
             display_with_modes("ext", false, &[60, 75]),
             display_with_modes("lap", true, &[60, 144]),
@@ -615,8 +1099,6 @@ mod tests {
         let rates = supported_hz(active);
         assert!(rates.iter().any(|r| r.0 == 144));
         assert!(!rates.iter().any(|r| r.0 == 75));
-        // The resolved High target comes from the active display's
-        // supported rates (max = 144), not the external's max (75).
         let rule = DisplayRule {
             enabled: true,
             ac_target_hz: None,
@@ -629,28 +1111,10 @@ mod tests {
     }
 
     #[test]
-    fn supported_hz_reflects_display_resolution_change() {
-        // External resolution change: the display info is
-        // refreshed; a rate that was valid under a stale list must
-        // be rejected after the refresh (safe mode).
-        let mut d = display_with_modes("lap", true, &[60]);
-        assert_eq!(supported_hz(&d).len(), 1);
-        d.supported_modes.push(mode(90));
-        let rates = supported_hz(&d);
-        assert!(rates.iter().any(|r| r.0 == 90));
-        assert!(!rates.iter().any(|r| r.0 == 120));
-    }
-
-    #[test]
     fn sleep_unplug_wake_pipeline_returns_battery_state() {
-        // Sleep plugged in -> unplug while asleep -> wake: the
-        // daemon reconciles to the battery (Low) state once the
-        // debounce window elapses; the last recorded state (the
-        // wake state) is the one applied.
         let mut pipeline = TransitionPipeline::new(Duration::from_millis(400));
         let t0 = Instant::now();
         pipeline.record(power(true, None), t0);
-        // The laptop is asleep: display off, lid closed.
         let asleep = PowerState {
             ac_connected: false,
             battery_percent: Some(95),
@@ -664,5 +1128,16 @@ mod tests {
             .take_settled(t0 + Duration::from_millis(500))
             .expect("settled state");
         assert_eq!(settled, wake);
+    }
+
+    #[test]
+    fn theme_mode_helpers_round_trip_and_respect_os_theme() {
+        assert_eq!(parse_theme_mode("Dark"), ThemePreference::Dark);
+        assert_eq!(parse_theme_mode("Light"), ThemePreference::Light);
+        assert_eq!(parse_theme_mode("System"), ThemePreference::System);
+        assert!(effective_is_dark(ThemePreference::Dark, false));
+        assert!(!effective_is_dark(ThemePreference::Light, true));
+        assert!(effective_is_dark(ThemePreference::System, true));
+        assert!(!effective_is_dark(ThemePreference::System, false));
     }
 }

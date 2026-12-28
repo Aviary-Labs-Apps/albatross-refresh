@@ -20,6 +20,10 @@ use clap::{Parser, Subcommand};
 /// Command-line interface.
 #[derive(Parser, Debug)]
 pub struct Cli {
+    /// Start in the system tray without opening the settings window.
+    #[arg(long, alias = "minimized")]
+    pub hidden: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -156,8 +160,11 @@ impl Cli {
     pub fn execute(&self) -> Result<()> {
         match &self.command {
             None => {
-                // No subcommand: start the daemon + tray.
-                crate::daemon::start().map_err(anyhow::Error::msg)
+                // No subcommand: start the daemon + tray on the main
+                // event loop. Show the settings window on manual launch;
+                // stay quiet in the tray when started with `--hidden`.
+                let show_settings = !self.hidden;
+                crate::daemon::start(show_settings).map_err(anyhow::Error::msg)
             }
             Some(Commands::Status) => self.status().map_err(anyhow::Error::msg),
             Some(Commands::ListModes) => self.list_modes().map_err(anyhow::Error::msg),
@@ -261,6 +268,22 @@ mod tests {
     #[test]
     fn cli_rejects_apply_without_hz() {
         assert!(Cli::try_parse_from(["albatross", "apply"]).is_err());
+    }
+
+    #[test]
+    fn cli_defaults_to_showing_settings_and_accepts_hidden_flag() {
+        let default_cli = Cli::try_parse_from(["albatross"]).expect("parse default cli");
+        assert!(default_cli.command.is_none());
+        assert!(!default_cli.hidden);
+
+        let hidden_cli = Cli::try_parse_from(["albatross", "--hidden"]).expect("parse hidden cli");
+        assert!(hidden_cli.command.is_none());
+        assert!(hidden_cli.hidden);
+
+        let minimized_cli =
+            Cli::try_parse_from(["albatross", "--minimized"]).expect("parse minimized cli");
+        assert!(minimized_cli.command.is_none());
+        assert!(minimized_cli.hidden);
     }
 
     #[cfg(not(target_os = "windows"))]
