@@ -150,4 +150,4 @@ Albatross is licensed under the MIT License. See [LICENSE](LICENSE).
 
 ## AI Disclosure
 
-This project is planned, architected, and developed with the assistance of AI coding and design tools (**Gemini** for architecture planning, naming, and task specification. All architectural decisions, hardware verification, testing, and final code reviews are performed by the project maintainer.
+This project is planned, architected, and developed with the assistance of AI coding and design tools. All architectural decisions, hardware verification, testing, and final code reviews are performed by the project maintainer.
