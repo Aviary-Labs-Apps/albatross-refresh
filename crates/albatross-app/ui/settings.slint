@@ -63,14 +63,23 @@ export component SettingsWindow inherits Window {
                     spacing: 10px;
                     alignment: start;
 
-                    Image {
-                        source: Theme.is_dark
-                            ? @image-url("../../../assets/icons/albatross-dark.png")
-                            : @image-url("../../../assets/icons/albatross-light.png");
-                        image-fit: contain;
-                        width: 28px;
-                        height: 28px;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+
+                        Image {
+                            source: Theme.is_dark
+                                ? @image-url("../../../assets/icons/albatross-dark.png")
+                                : @image-url("../../../assets/icons/albatross-light.png");
+                            // Crop transparent padding around the 2048x2048 brand mark
+                            // so the bird fills its box cleanly without distorting aspect ratio.
+                            source-clip-x: 146;
+                            source-clip-y: 684;
+                            source-clip-width: 1754;
+                            source-clip-height: 679;
+                            image-fit: contain;
+                            width: 84px;
+                            height: 34px;
+                        }
                     }
 
                     VerticalLayout {
