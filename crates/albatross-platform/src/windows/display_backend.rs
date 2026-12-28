@@ -15,8 +15,8 @@ use albatross_core::state::{DisplayInfo, DisplayMode, RefreshRateHz};
 use windows_sys::core::PCWSTR;
 use windows_sys::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, CDS_TEST, DEVMODEW,
-    DISPLAY_DEVICEW, DISP_CHANGE, DISP_CHANGE_BADMODE, DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL,
-    DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
+    DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISP_CHANGE, DISP_CHANGE_BADMODE,
+    DISP_CHANGE_FAILED, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
 };
 
 pub struct DisplayBackendWindows;
@@ -99,20 +99,42 @@ fn wide_to_string(buf: &[u16]) -> String {
     s
 }
 
-/// Enumerate display devices via `EnumDisplayDevicesW`.
+/// Allocate a zeroed `DISPLAY_DEVICEW` with `cb` initialized as Win32 requires.
+fn init_display_device() -> DISPLAY_DEVICEW {
+    // SAFETY: DISPLAY_DEVICEW is a plain Win32 C struct for which all-zeros is valid.
+    let mut dev: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+    dev.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+    dev
+}
+
+/// Allocate a zeroed `DEVMODEW` with `dmSize` initialized as Win32 requires.
+fn init_devmode() -> DEVMODEW {
+    // SAFETY: DEVMODEW is a plain Win32 C struct for which all-zeros is valid.
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    mode
+}
+
+/// Return true when a `DISPLAY_DEVICEW.StateFlags` value marks an active desktop output.
+fn is_attached_to_desktop(state_flags: u32) -> bool {
+    (state_flags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0
+}
+
+/// Enumerate display devices attached to the desktop via `EnumDisplayDevicesW`.
 fn enumerate_display_devices() -> Result<Vec<DISPLAY_DEVICEW>, PlatformError> {
     let mut devices = Vec::new();
     let mut index: u32 = 0;
     loop {
-        // SAFETY: `dev` is a valid, zeroed DISPLAY_DEVICEW; the
-        // call only writes into it.
-        let mut dev: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
-        // SAFETY: the arguments are valid for the duration of the call.
+        let mut dev = init_display_device();
+        // SAFETY: `dev` is initialized with the correct `cb` size and
+        // remains valid for the duration of the call.
         let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut dev, 0) };
         if ok == 0 {
             break;
         }
-        devices.push(dev);
+        if is_attached_to_desktop(dev.StateFlags) {
+            devices.push(dev);
+        }
         index += 1;
     }
     Ok(devices)
@@ -121,10 +143,9 @@ fn enumerate_display_devices() -> Result<Vec<DISPLAY_DEVICEW>, PlatformError> {
 /// Get the current display settings (DEVMODEW) for a device.
 fn current_devmode(device_name: &str) -> Result<DEVMODEW, PlatformError> {
     let name_ptr = wide_ptr(device_name);
-    // SAFETY: `mode` is a valid, zeroed DEVMODEW; the call only
-    // writes into it.
-    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
-    // SAFETY: the arguments are valid for the duration of the call.
+    let mut mode = init_devmode();
+    // SAFETY: `mode` is initialized with the correct `dmSize` and
+    // remains valid for the duration of the call.
     let ok = unsafe { EnumDisplaySettingsW(name_ptr, ENUM_CURRENT_SETTINGS, &mut mode) };
     if ok == 0 {
         return Err(PlatformError::Win32(format!(
@@ -151,4 +172,30 @@ fn wide_ptr(s: &str) -> PCWSTR {
     let ptr: *const u16 = buf.as_ptr();
     std::mem::forget(buf);
     ptr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_display_device_sets_cb_size() {
+        let dev = init_display_device();
+        assert_eq!(dev.cb, std::mem::size_of::<DISPLAY_DEVICEW>() as u32);
+    }
+
+    #[test]
+    fn init_devmode_sets_dm_size() {
+        let mode = init_devmode();
+        assert_eq!(mode.dmSize, std::mem::size_of::<DEVMODEW>() as u16);
+    }
+
+    #[test]
+    fn is_attached_to_desktop_filters_unattached_outputs() {
+        assert!(!is_attached_to_desktop(0));
+        assert!(is_attached_to_desktop(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP));
+        assert!(is_attached_to_desktop(
+            DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | 0x4
+        ));
+    }
 }
