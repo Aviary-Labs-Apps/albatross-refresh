@@ -4,8 +4,8 @@ import "./fonts/Fraunces-SemiBold.ttf";
 import "./fonts/Fraunces-SemiBoldItalic.ttf";
 
 import { Theme } from "./theme.slint";
-import { Card, SectionHeader, ToggleSwitch, ThemedCheckBox, ThemedSlider, FieldFrame, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
-import { ComboBox, ScrollView, LineEdit, TextEdit, Palette } from "std-widgets.slint";
+import { Card, SectionHeader, ToggleSwitch, ThemedCheckBox, ThemedSlider, ThemedComboBox, ThemedLineEdit, ThemedTextEdit, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 
 export { Theme }
 
@@ -208,17 +208,13 @@ export component SettingsWindow inherits Window {
                             min-width: 110px;
                         }
 
-                        FieldFrame {
+                        ThemedComboBox {
                             horizontal-stretch: 1;
-
-                            ComboBox {
-                                horizontal-stretch: 1;
-                                model: root.display-names;
-                                current-value <=> root.selected-display;
-                                enabled: root.display-names.length > 0;
-                                selected(value) => {
-                                    root.display-selected(value);
-                                }
+                            model: root.display-names;
+                            current-value <=> root.selected-display;
+                            enabled: root.display-names.length > 0;
+                            selected(value) => {
+                                root.display-selected(value);
                             }
                         }
                     }
@@ -827,19 +823,14 @@ export component SettingsWindow inherits Window {
                             color: Theme.text_primary;
                         }
 
-                        FieldFrame {
-                            focused: title-input.has-focus;
-
-                            title-input := LineEdit {
-                                horizontal-stretch: 1;
-                                text <=> root.feedback-title;
-                                enabled: !root.feedback-submitting;
-                                placeholder-text: root.feedback-kind == "Bug"
-                                    ? "Short summary of the bug"
-                                    : (root.feedback-kind == "Feature"
-                                        ? "Short summary of your feature idea"
-                                        : "Short summary of your feedback");
-                            }
+                        ThemedLineEdit {
+                            text <=> root.feedback-title;
+                            enabled: !root.feedback-submitting;
+                            placeholder-text: root.feedback-kind == "Bug"
+                                ? "Short summary of the bug"
+                                : (root.feedback-kind == "Feature"
+                                    ? "Short summary of your feature idea"
+                                    : "Short summary of your feedback");
                         }
                     }
 
@@ -853,22 +844,16 @@ export component SettingsWindow inherits Window {
                             color: Theme.text_primary;
                         }
 
-                        FieldFrame {
+                        ThemedTextEdit {
                             height: 112px;
-                            focused: details-input.has-focus;
-
-                            details-input := TextEdit {
-                                horizontal-stretch: 1;
-                                vertical-stretch: 1;
-                                text <=> root.feedback-description;
-                                enabled: !root.feedback-submitting;
-                                wrap: word-wrap;
-                                placeholder-text: root.feedback-kind == "Bug"
-                                    ? "What happened, what you expected, and steps to reproduce..."
-                                    : (root.feedback-kind == "Feature"
-                                        ? "Describe the feature and how it would help..."
-                                        : "Share what's working well or what could be better...");
-                            }
+                            text <=> root.feedback-description;
+                            enabled: !root.feedback-submitting;
+                            wrap: word-wrap;
+                            placeholder-text: root.feedback-kind == "Bug"
+                                ? "What happened, what you expected, and steps to reproduce..."
+                                : (root.feedback-kind == "Feature"
+                                    ? "Describe the feature and how it would help..."
+                                    : "Share what's working well or what could be better...");
                         }
                     }
 
