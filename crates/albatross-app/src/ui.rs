@@ -39,6 +39,9 @@ pub struct SettingsCallbacks {
     pub on_auto_launch_toggled: Box<dyn Fn(bool)>,
     pub on_restore_on_exit_toggled: Box<dyn Fn(bool)>,
     pub on_theme_selected: Box<dyn Fn(String)>,
+    pub on_feedback_submit: Box<dyn Fn(String, String, String, bool)>,
+    pub on_feedback_open_url: Box<dyn Fn(String)>,
+    pub on_feedback_closed: Box<dyn Fn()>,
     pub on_close: Box<dyn Fn()>,
 }
 
@@ -122,6 +125,20 @@ impl SettingsWindowHandle {
         window.on_theme_selected(move |value| {
             (callbacks.on_theme_selected)(value.to_string());
         });
+        window.on_feedback_submit(move |kind, title, description, include_diag| {
+            (callbacks.on_feedback_submit)(
+                kind.to_string(),
+                title.to_string(),
+                description.to_string(),
+                include_diag,
+            );
+        });
+        window.on_feedback_open_url(move |url| {
+            (callbacks.on_feedback_open_url)(url.to_string());
+        });
+        window.on_feedback_closed(move || {
+            (callbacks.on_feedback_closed)();
+        });
 
         let on_close = callbacks.on_close;
         window.window().on_close_requested(move || {
@@ -168,6 +185,29 @@ impl SettingsWindowHandle {
     pub fn set_error(&self, message: &str) {
         if let Some(window) = &self.window {
             window.set_error_message(SharedString::from(message));
+        }
+    }
+
+    /// Update whether a feedback submission is currently in flight.
+    pub fn set_feedback_submitting(&self, submitting: bool) {
+        if let Some(window) = &self.window {
+            window.set_feedback_submitting(submitting);
+        }
+    }
+
+    /// Update the inline error message inside the feedback modal.
+    pub fn set_feedback_error(&self, message: &str) {
+        if let Some(window) = &self.window {
+            window.set_feedback_error(SharedString::from(message));
+        }
+    }
+
+    /// Show the created GitHub issue URL inside the feedback modal.
+    pub fn set_feedback_success(&self, issue_url: &str) {
+        if let Some(window) = &self.window {
+            window.set_feedback_submitting(false);
+            window.set_feedback_error(SharedString::from(""));
+            window.set_feedback_issue_url(SharedString::from(issue_url));
         }
     }
 }

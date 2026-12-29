@@ -2,6 +2,7 @@
 
 mod cli;
 mod daemon;
+mod feedback;
 mod tray;
 mod ui;
 

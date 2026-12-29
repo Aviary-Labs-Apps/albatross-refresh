@@ -23,6 +23,7 @@ use albatross_core::rules::{self, DisplayRule};
 use albatross_core::state::{DisplayInfo, PowerState, RefreshRateHz, TargetTier};
 use albatross_platform::{DisplayBackend, PlatformError, PowerEvent, PowerMonitor};
 
+use crate::feedback::{self, FeedbackKind};
 use crate::tray::{self, TrayEvent, TrayHandle, TrayMenuModel};
 use crate::ui::{SettingsCallbacks, SettingsData, SettingsWindowHandle};
 
@@ -531,6 +532,7 @@ struct AppController {
     settings_ui: SettingsWindowHandle,
     os_dark: bool,
     last_error: String,
+    feedback_request_id: u64,
     shutdown_sent: bool,
 }
 
@@ -845,11 +847,83 @@ fn build_settings_callbacks() -> SettingsCallbacks {
                 ctrl.save_and_notify();
             });
         }),
+        on_feedback_submit: Box::new(|kind_label, title, description, include_diagnostics| {
+            with_controller(|ctrl| {
+                let kind = FeedbackKind::from_label(&kind_label);
+                let validated = match feedback::validate_submission(&title, &description) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        ctrl.settings_ui.set_feedback_error(&err);
+                        return;
+                    }
+                };
+                let endpoint = match feedback::resolve_endpoint() {
+                    Ok(url) => url,
+                    Err(err) => {
+                        ctrl.settings_ui.set_feedback_error(&err);
+                        return;
+                    }
+                };
+                let diagnostics = if include_diagnostics {
+                    let status = lock_state(&ctrl.runtime_state).status_line.clone();
+                    Some(feedback::format_diagnostics(
+                        &ctrl.displays,
+                        ctrl.active_display_id.as_deref(),
+                        &ctrl.config,
+                        &status,
+                    ))
+                } else {
+                    None
+                };
+                let payload = feedback::build_payload(kind, validated, diagnostics);
+
+                ctrl.feedback_request_id = ctrl.feedback_request_id.wrapping_add(1);
+                let request_id = ctrl.feedback_request_id;
+                ctrl.settings_ui.set_feedback_error("");
+                ctrl.settings_ui.set_feedback_submitting(true);
+
+                std::thread::spawn(move || {
+                    let result = feedback::submit_feedback(&endpoint, &payload);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        with_controller(|ctrl| {
+                            if ctrl.feedback_request_id != request_id {
+                                return;
+                            }
+                            match result {
+                                Ok(created) => {
+                                    ctrl.settings_ui.set_feedback_success(&created.url);
+                                }
+                                Err(err) => {
+                                    ctrl.settings_ui.set_feedback_submitting(false);
+                                    ctrl.settings_ui.set_feedback_error(&err);
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        }),
+        on_feedback_open_url: Box::new(|url| {
+            if let Err(err) = feedback::open_issue_url(&url) {
+                with_controller(|ctrl| {
+                    ctrl.settings_ui.set_feedback_error(&err);
+                });
+            }
+        }),
+        on_feedback_closed: Box::new(|| {
+            with_controller(|ctrl| {
+                ctrl.feedback_request_id = ctrl.feedback_request_id.wrapping_add(1);
+                ctrl.settings_ui.set_feedback_submitting(false);
+            });
+        }),
         on_close: Box::new(|| {
             // Defer dropping the SettingsWindow until control returns
             // to the event loop so its HWND is destroyed cleanly.
             let _ = slint::invoke_from_event_loop(|| {
-                with_controller(|ctrl| ctrl.settings_ui.close());
+                with_controller(|ctrl| {
+                    ctrl.feedback_request_id = ctrl.feedback_request_id.wrapping_add(1);
+                    ctrl.settings_ui.close();
+                });
             });
         }),
     }
@@ -929,6 +1003,7 @@ pub fn start(show_settings_on_start: bool) -> Result<(), String> {
         settings_ui: SettingsWindowHandle::new(),
         os_dark,
         last_error: String::new(),
+        feedback_request_id: 0,
         shutdown_sent: false,
     };
 

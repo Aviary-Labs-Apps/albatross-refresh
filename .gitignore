@@ -1,3 +1,4 @@
 /tasks/
 /target/
 /packaging/windows/Output/
+.wrangler/

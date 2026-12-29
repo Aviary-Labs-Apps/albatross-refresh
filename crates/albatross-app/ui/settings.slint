@@ -1,15 +1,15 @@
 // Main settings window (task 06).
 
 import { Theme } from "./theme.slint";
-import { Card, SectionHeader, ToggleSwitch, StatusBadge, HzSelect, SegmentedOption } from "./components.slint";
-import { ComboBox, Slider, ScrollView } from "std-widgets.slint";
+import { Card, SectionHeader, ToggleSwitch, StatusBadge, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
+import { ComboBox, Slider, ScrollView, LineEdit, TextEdit, CheckBox } from "std-widgets.slint";
 
 export { Theme }
 
 // Inputs and callbacks wired from Rust.
 export component SettingsWindow inherits Window {
     preferred-width: 460px;
-    preferred-height: 580px;
+    preferred-height: 616px;
     min-width: 420px;
     min-height: 520px;
     title: "Albatross Refresh Control";
@@ -34,6 +34,16 @@ export component SettingsWindow inherits Window {
     in-out property <string> theme-mode: "Dark";
     in property <string> error-message: "";
 
+    // Feedback / bug report modal state.
+    in-out property <bool> feedback-open: false;
+    in-out property <string> feedback-kind: "Bug";
+    in-out property <string> feedback-title: "";
+    in-out property <string> feedback-description: "";
+    in-out property <bool> feedback-include-diagnostics: true;
+    in property <bool> feedback-submitting: false;
+    in-out property <string> feedback-error: "";
+    in-out property <string> feedback-issue-url: "";
+
     // Callbacks handled by Rust.
     callback display-selected(string);
     callback display-enabled-toggled(bool);
@@ -44,6 +54,26 @@ export component SettingsWindow inherits Window {
     callback auto-launch-toggled(bool);
     callback restore-on-exit-toggled(bool);
     callback theme-selected(string);
+    callback feedback-submit(string, string, string, bool);
+    callback feedback-open-url(string);
+    callback feedback-closed();
+
+    function open-feedback(kind: string, include-diag: bool) {
+        root.feedback-kind = kind;
+        root.feedback-title = "";
+        root.feedback-description = "";
+        root.feedback-include-diagnostics = include-diag;
+        root.feedback-error = "";
+        root.feedback-issue-url = "";
+        root.feedback-open = true;
+    }
+
+    function close-feedback() {
+        root.feedback-open = false;
+        root.feedback-error = "";
+        root.feedback-issue-url = "";
+        root.feedback-closed();
+    }
 
     ScrollView {
         width: 100%;
@@ -387,6 +417,312 @@ export component SettingsWindow inherits Window {
                                         root.theme-selected("System");
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Footer: bug reports, feature requests, and general feedback.
+            HorizontalLayout {
+                alignment: center;
+                padding-top: 2px;
+                padding-bottom: 4px;
+
+                LinkText {
+                    text: "Report a bug, request a feature, or share feedback";
+                    clicked => {
+                        root.open-feedback("Bug", true);
+                    }
+                }
+            }
+        }
+    }
+
+    // In-window modal overlay for bug reports, feature requests, and feedback.
+    if root.feedback-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000099;
+
+        // Absorb pointer events so underlying controls cannot be clicked.
+        TouchArea {}
+
+        modal := Card {
+            width: Math.min(root.width - 32px, 412px);
+            height: modal-layout.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: Math.max(12px, (root.height - self.height) / 2);
+
+            modal-layout := VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+
+                    Text {
+                        text: root.feedback-issue-url == ""
+                            ? "Report a bug or share feedback"
+                            : "Submission received";
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text_primary;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 6px;
+                        background: close-touch.has-hover ? Theme.bg_elevated : transparent;
+
+                        Text {
+                            text: "×";
+                            font-size: 16px;
+                            color: Theme.text_secondary;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.close-feedback();
+                            }
+                        }
+                    }
+                }
+
+                if root.feedback-issue-url != "" : VerticalLayout {
+                    spacing: 12px;
+
+                    Text {
+                        text: "Thanks for helping improve Albatross! Your report was created as a public GitHub issue:";
+                        font-size: 13px;
+                        color: Theme.text_secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        background: Theme.bg_elevated;
+                        border-width: 1px;
+                        border-color: Theme.border_subtle;
+                        border-radius: 6px;
+
+                        VerticalLayout {
+                            padding: 10px;
+
+                            LinkText {
+                                text: root.feedback-issue-url;
+                                base-color: Theme.accent_primary;
+                                wrap: true;
+                                clicked => {
+                                    root.feedback-open-url(root.feedback-issue-url);
+                                }
+                            }
+                        }
+                    }
+
+                    if root.feedback-error != "" : Rectangle {
+                        background: Theme.bg_elevated;
+                        border-width: 1px;
+                        border-color: Theme.status_threshold;
+                        border-radius: 6px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+
+                            Text {
+                                text: root.feedback-error;
+                                font-size: 12px;
+                                color: Theme.status_threshold;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+
+                        ActionButton {
+                            label: "Done";
+                            primary: true;
+                            clicked => {
+                                root.close-feedback();
+                            }
+                        }
+                    }
+                }
+
+                if root.feedback-issue-url == "" : VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "Bug reports, feature requests, and feedback are posted as public GitHub issues — no GitHub account required.";
+                        font-size: 12px;
+                        color: Theme.text_secondary;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        background: Theme.bg_canvas;
+                        border-width: 1px;
+                        border-color: Theme.border_subtle;
+                        border-radius: 8px;
+
+                        HorizontalLayout {
+                            padding: 3px;
+                            spacing: 4px;
+
+                            SegmentedOption {
+                                horizontal-stretch: 1;
+                                label: "Bug";
+                                active: root.feedback-kind == "Bug";
+                                clicked => {
+                                    if (!root.feedback-submitting) {
+                                        root.feedback-kind = "Bug";
+                                    }
+                                }
+                            }
+
+                            SegmentedOption {
+                                horizontal-stretch: 1;
+                                label: "Feature";
+                                active: root.feedback-kind == "Feature";
+                                clicked => {
+                                    if (!root.feedback-submitting) {
+                                        root.feedback-kind = "Feature";
+                                    }
+                                }
+                            }
+
+                            SegmentedOption {
+                                horizontal-stretch: 1;
+                                label: "Feedback";
+                                active: root.feedback-kind == "Feedback";
+                                clicked => {
+                                    if (!root.feedback-submitting) {
+                                        root.feedback-kind = "Feedback";
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "Title";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.text_primary;
+                        }
+
+                        LineEdit {
+                            text <=> root.feedback-title;
+                            enabled: !root.feedback-submitting;
+                            placeholder-text: root.feedback-kind == "Bug"
+                                ? "Short summary of the bug"
+                                : (root.feedback-kind == "Feature"
+                                    ? "Short summary of your feature idea"
+                                    : "Short summary of your feedback");
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        Text {
+                            text: "Details";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.text_primary;
+                        }
+
+                        TextEdit {
+                            height: 112px;
+                            text <=> root.feedback-description;
+                            enabled: !root.feedback-submitting;
+                            wrap: word-wrap;
+                            placeholder-text: root.feedback-kind == "Bug"
+                                ? "What happened, what you expected, and steps to reproduce..."
+                                : (root.feedback-kind == "Feature"
+                                    ? "Describe the feature and how it would help..."
+                                    : "Share what's working well or what could be better...");
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 2px;
+
+                        CheckBox {
+                            text: "Include anonymous diagnostics";
+                            checked <=> root.feedback-include-diagnostics;
+                            enabled: !root.feedback-submitting;
+                        }
+
+                        Text {
+                            text: "App version, OS, display modes, and current rules.";
+                            font-size: 11px;
+                            color: Theme.text_secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.feedback-error != "" : Rectangle {
+                        background: Theme.bg_elevated;
+                        border-width: 1px;
+                        border-color: Theme.status_threshold;
+                        border-radius: 6px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 7px;
+                            padding-bottom: 7px;
+
+                            Text {
+                                text: root.feedback-error;
+                                font-size: 12px;
+                                color: Theme.status_threshold;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        ActionButton {
+                            label: "Cancel";
+                            enabled: !root.feedback-submitting;
+                            clicked => {
+                                root.close-feedback();
+                            }
+                        }
+
+                        ActionButton {
+                            label: root.feedback-submitting ? "Submitting…" : "Submit";
+                            primary: true;
+                            enabled: !root.feedback-submitting
+                                && root.feedback-title != ""
+                                && root.feedback-description != "";
+                            clicked => {
+                                root.feedback-submit(
+                                    root.feedback-kind,
+                                    root.feedback-title,
+                                    root.feedback-description,
+                                    root.feedback-include-diagnostics
+                                );
                             }
                         }
                     }
