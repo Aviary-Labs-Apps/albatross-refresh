@@ -26,3 +26,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Fraunces font
+
+`crates/albatross-app/ui/fonts/Fraunces-SemiBold.ttf` and
+`crates/albatross-app/ui/fonts/Fraunces-SemiBoldItalic.ttf` are bundled
+from the Fraunces typeface by The Fraunces Project Authors
+(https://github.com/undercasetype/Fraunces) under the SIL Open Font License,
+Version 1.1. The full license text is included in
+`crates/albatross-app/ui/fonts/OFL.txt`.
