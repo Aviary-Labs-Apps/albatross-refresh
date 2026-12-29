@@ -445,7 +445,10 @@ export component ThemedSlider {
 }
 
 // FieldFrame: crisp theme-aware outer border and surface contrast for std-widgets inputs.
+// When `focused` is true, draws a Theme.accent_primary bottom bar over Fluent's OS-accent focus underline.
 export component FieldFrame inherits Rectangle {
+    in property <bool> focused: false;
+
     border-radius: 5px;
     border-width: 1px;
     border-color: Theme.border_subtle;
@@ -454,6 +457,15 @@ export component FieldFrame inherits Rectangle {
     HorizontalLayout {
         padding: 1px;
         @children
+    }
+
+    if root.focused : Rectangle {
+        x: 4px;
+        y: parent.height - 3px;
+        width: parent.width - 8px;
+        height: 3px;
+        border-radius: 1px;
+        background: Theme.accent_primary;
     }
 }
 

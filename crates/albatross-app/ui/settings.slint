@@ -475,7 +475,7 @@ export component SettingsWindow inherits Window {
                 }
 
                 LinkText {
-                    text: "Report a bug, request a feature, or share feedback";
+                    text: "Share feedback";
                     clicked => {
                         root.open-feedback("Bug", true);
                     }
@@ -828,7 +828,9 @@ export component SettingsWindow inherits Window {
                         }
 
                         FieldFrame {
-                            LineEdit {
+                            focused: title-input.has-focus;
+
+                            title-input := LineEdit {
                                 horizontal-stretch: 1;
                                 text <=> root.feedback-title;
                                 enabled: !root.feedback-submitting;
@@ -853,8 +855,9 @@ export component SettingsWindow inherits Window {
 
                         FieldFrame {
                             height: 112px;
+                            focused: details-input.has-focus;
 
-                            TextEdit {
+                            details-input := TextEdit {
                                 horizontal-stretch: 1;
                                 vertical-stretch: 1;
                                 text <=> root.feedback-description;
