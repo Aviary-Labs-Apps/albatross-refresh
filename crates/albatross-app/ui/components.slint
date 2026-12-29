@@ -110,3 +110,82 @@ export component SegmentedOption inherits Rectangle {
         }
     }
 }
+
+// LinkText: subtle clickable text with accent hover highlight and underline.
+export component LinkText inherits Rectangle {
+    in property <string> text: "";
+    in property <color> base-color: Theme.text_secondary;
+    in property <length> font-size: 12px;
+    in property <bool> wrap: false;
+    callback clicked();
+
+    height: content.preferred-height;
+    width: content.preferred-width;
+
+    content := VerticalLayout {
+        spacing: 1px;
+
+        Text {
+            text: root.text;
+            font-size: root.font-size;
+            color: touch.has-hover ? Theme.accent_hover : root.base-color;
+            wrap: root.wrap ? word-wrap : no-wrap;
+        }
+
+        Rectangle {
+            height: 1px;
+            background: touch.has-hover ? Theme.accent_hover : transparent;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// ActionButton: themed button for modal primary and secondary actions.
+export component ActionButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 6px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.border_subtle;
+    background: !root.enabled
+        ? Theme.bg_elevated
+        : (root.primary
+            ? (touch.has-hover ? Theme.accent_hover : Theme.accent_primary)
+            : (touch.has-hover ? Theme.bg_elevated : transparent));
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? Theme.on_accent : Theme.text_primary;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
