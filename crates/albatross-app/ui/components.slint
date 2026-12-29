@@ -1,7 +1,7 @@
 // Reusable components for the Albatross settings window (task 06).
 
 import { Theme } from "./theme.slint";
-import { Switch, ComboBox } from "std-widgets.slint";
+import { ComboBox } from "std-widgets.slint";
 
 // Card: a rounded surface with a subtle border (radius 10px).
 export component Card inherits Rectangle {
@@ -21,21 +21,451 @@ export component SectionHeader inherits Text {
     color: Theme.text_secondary;
 }
 
-// ToggleSwitch: wraps the standard Switch; `checked` mirrors the host value.
+// ToggleSwitch: theme-styled toggle switch using Theme accent tokens.
 export component ToggleSwitch {
     in-out property <bool> checked: false;
     in property <string> label: "";
     in property <bool> enabled: true;
     callback toggled(bool);
 
-    Switch {
-        width: 100%;
-        checked <=> root.checked;
-        text: root.label;
-        enabled: root.enabled;
-        toggled => {
-            root.toggled(self.checked);
+    private property <bool> has-focus: focus-scope.has-focus;
+
+    function toggle-checked() {
+        if (!root.enabled) {
+            return;
         }
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+
+    min-width: max(40px, layout.min-width);
+    min-height: max(22px, layout.min-height);
+    vertical-stretch: 0;
+    accessible-role: switch;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    accessible-action-default => {
+        root.toggle-checked();
+    }
+    forward-focus: focus-scope;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    layout := HorizontalLayout {
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 40px;
+                height: 20px;
+
+                if root.has-focus && root.enabled : Rectangle {
+                    x: -3px;
+                    y: -3px;
+                    width: parent.width + 6px;
+                    height: parent.height + 6px;
+                    border-radius: 13px;
+                    border-width: 1px;
+                    border-color: Theme.accent_primary;
+                }
+
+                track := Rectangle {
+                    border-radius: 10px;
+                    border-width: (!root.enabled || !root.checked) ? 1px : 0px;
+                    border-color: !root.enabled
+                        ? Theme.border_subtle
+                        : Theme.text_secondary;
+                    background: !root.enabled
+                        ? Theme.bg_elevated
+                        : (root.checked
+                            ? (touch.has-hover ? Theme.accent_hover : Theme.accent_primary)
+                            : (touch.has-hover ? Theme.bg_elevated : Theme.bg_canvas));
+
+                    animate background, border-color { duration: 120ms; }
+                }
+
+                thumb := Rectangle {
+                    x: root.checked ? parent.width - self.width - 4px : 4px;
+                    y: (parent.height - self.height) / 2;
+                    width: (touch.pressed && root.enabled) ? 14px : 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: !root.enabled
+                        ? Theme.text_secondary
+                        : (root.checked ? Theme.on_accent : Theme.text_secondary);
+
+                    animate x, width, background { duration: 120ms; }
+                }
+            }
+        }
+
+        if root.label != "" : Text {
+            text: root.label;
+            font-size: 14px;
+            color: root.enabled ? Theme.text_primary : Theme.text_secondary;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus-scope.focus();
+            root.toggle-checked();
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.toggle-checked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// ThemedCheckBox: theme-styled checkbox using Theme accent tokens.
+export component ThemedCheckBox {
+    in-out property <bool> checked: false;
+    in property <string> text: "";
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    private property <bool> has-focus: focus-scope.has-focus;
+
+    function toggle-checked() {
+        if (!root.enabled) {
+            return;
+        }
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+
+    min-height: max(20px, layout.min-height);
+    vertical-stretch: 0;
+    accessible-role: checkbox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    accessible-action-default => {
+        root.toggle-checked();
+    }
+    forward-focus: focus-scope;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    layout := HorizontalLayout {
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 18px;
+                height: 18px;
+
+                if root.has-focus && root.enabled : Rectangle {
+                    x: -3px;
+                    y: -3px;
+                    width: parent.width + 6px;
+                    height: parent.height + 6px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Theme.accent_primary;
+                }
+
+                Rectangle {
+                    border-radius: 4px;
+                    border-width: (!root.enabled || !root.checked) ? 1px : 0px;
+                    border-color: !root.enabled
+                        ? Theme.border_subtle
+                        : Theme.text_secondary;
+                    background: !root.enabled
+                        ? Theme.bg_elevated
+                        : (root.checked
+                            ? (touch.has-hover ? Theme.accent_hover : Theme.accent_primary)
+                            : (touch.has-hover ? Theme.bg_elevated : Theme.bg_canvas));
+
+                    animate background, border-color { duration: 120ms; }
+                }
+
+                if root.checked : Path {
+                    width: 12px;
+                    height: 12px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 2 6.5 L 4.8 9.2 L 10 3";
+                    stroke: root.enabled ? Theme.on_accent : Theme.text_secondary;
+                    stroke-width: 1.8px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                }
+            }
+        }
+
+        if root.text != "" : Text {
+            text: root.text;
+            font-size: 13px;
+            color: root.enabled ? Theme.text_primary : Theme.text_secondary;
+            vertical-alignment: center;
+            horizontal-alignment: left;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus-scope.focus();
+            root.toggle-checked();
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.toggle-checked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// ThemedSlider: horizontal slider using Theme accent tokens.
+// Emits `changed` and `released` without breaking one-way `value` bindings.
+export component ThemedSlider {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <float> value: 0;
+    in property <bool> enabled: true;
+    callback changed(float);
+    callback released(float);
+
+    private property <bool> dragging: false;
+    private property <float> drag-value: root.value;
+    private property <float> range: Math.max(0.0001, root.maximum - root.minimum);
+    private property <float> displayed-value: root.dragging ? root.drag-value : root.value;
+    private property <float> ratio: Math.clamp((root.displayed-value - root.minimum) / root.range, 0, 1);
+    private property <length> thumb-size: 20px;
+    private property <length> travel: Math.max(0px, root.width - root.thumb-size);
+    private property <length> thumb-x: root.travel * root.ratio;
+    private property <bool> active: root.enabled && (touch.has-hover || root.dragging);
+
+    pure function snap-value(raw: float) -> float {
+        let clamped = Math.clamp(raw, root.minimum, root.maximum);
+        if (root.step > 0) {
+            return Math.clamp(
+                root.minimum + Math.round((clamped - root.minimum) / root.step) * root.step,
+                root.minimum,
+                root.maximum
+            );
+        }
+        return clamped;
+    }
+
+    function value-for-x(px: length) -> float {
+        let span = Math.max(1px, root.width - root.thumb-size);
+        let frac = Math.clamp((px - root.thumb-size / 2) / span, 0, 1);
+        return root.snap-value(root.minimum + frac * root.range);
+    }
+
+    function commit-step(next: float) {
+        if (!root.enabled) {
+            return;
+        }
+        let snapped = root.snap-value(next);
+        if (snapped != root.value) {
+            root.changed(snapped);
+            root.released(snapped);
+        }
+    }
+
+    min-height: 22px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    accessible-role: slider;
+    accessible-enabled: root.enabled;
+    accessible-orientation: horizontal;
+    accessible-value: root.displayed-value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: Math.max(1, root.step);
+    accessible-action-set-value(v) => {
+        if (v.is-float()) {
+            root.commit-step(v.to-float());
+        }
+    }
+    accessible-action-increment => {
+        root.commit-step(root.value + (root.step > 0 ? root.step : 1));
+    }
+    accessible-action-decrement => {
+        root.commit-step(root.value - (root.step > 0 ? root.step : 1));
+    }
+    forward-focus: focus-scope;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    rail := Rectangle {
+        x: root.thumb-size / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.travel;
+        height: 4px;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: Theme.border_subtle;
+        background: Theme.bg_elevated;
+    }
+
+    track := Rectangle {
+        x: root.thumb-size / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-x;
+        height: 4px;
+        border-radius: 2px;
+        background: !root.enabled
+            ? Theme.text_secondary
+            : (root.active ? Theme.accent_hover : Theme.accent_primary);
+    }
+
+    thumb := Rectangle {
+        x: root.thumb-x;
+        y: (parent.height - self.height) / 2;
+        width: root.thumb-size;
+        height: root.thumb-size;
+        border-radius: root.thumb-size / 2;
+        border-width: 1px;
+        border-color: (focus-scope.has-focus && root.enabled)
+            ? Theme.accent_primary
+            : Theme.border_subtle;
+        background: Theme.bg_surface;
+
+        Rectangle {
+            width: root.dragging ? 10px : (touch.has-hover && root.enabled ? 14px : 12px);
+            height: self.width;
+            border-radius: self.width / 2;
+            background: !root.enabled
+                ? Theme.text_secondary
+                : (root.active ? Theme.accent_hover : Theme.accent_primary);
+
+            animate width, background { duration: 120ms; }
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+
+        pointer-event(event) => {
+            if (!root.enabled || event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.down) {
+                let next = root.value-for-x(self.mouse-x);
+                focus-scope.focus();
+                root.dragging = true;
+                root.drag-value = next;
+                if (next != root.value) {
+                    root.changed(next);
+                }
+            } else if (event.kind == PointerEventKind.up) {
+                if (root.dragging) {
+                    let final = root.drag-value;
+                    root.dragging = false;
+                    root.released(final);
+                }
+            } else if (event.kind == PointerEventKind.cancel) {
+                root.dragging = false;
+            }
+        }
+
+        moved => {
+            if (!root.enabled || !root.dragging) {
+                return;
+            }
+            let next = root.value-for-x(self.mouse-x);
+            if (next != root.drag-value) {
+                root.drag-value = next;
+                root.changed(next);
+            }
+        }
+    }
+
+    focus-scope := FocusScope {
+        x: 0px;
+        width: 0px;
+        height: 0px;
+        enabled: root.enabled;
+
+        key-pressed(event) => {
+            let delta = root.step > 0 ? root.step : 1;
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.commit-step(root.value + delta);
+                return accept;
+            }
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.commit-step(root.value - delta);
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.commit-step(root.minimum);
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.commit-step(root.maximum);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// FieldFrame: crisp theme-aware outer border and surface contrast for std-widgets inputs.
+// When `focused` is true, draws a Theme.accent_primary bottom bar over Fluent's OS-accent focus underline.
+export component FieldFrame inherits Rectangle {
+    in property <bool> focused: false;
+
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.border_subtle;
+    background: Theme.bg_canvas;
+
+    HorizontalLayout {
+        padding: 1px;
+        @children
+    }
+
+    if root.focused : Rectangle {
+        x: 4px;
+        y: parent.height - 3px;
+        width: parent.width - 8px;
+        height: 3px;
+        border-radius: 1px;
+        background: Theme.accent_primary;
     }
 }
 
@@ -46,13 +476,17 @@ export component HzSelect {
     in property <bool> enabled: true;
     callback selected(string);
 
-    ComboBox {
+    FieldFrame {
         width: 100%;
-        model: root.model;
-        current-value <=> root.current-value;
-        enabled: root.enabled;
-        selected(value) => {
-            root.selected(value);
+
+        ComboBox {
+            horizontal-stretch: 1;
+            model: root.model;
+            current-value <=> root.current-value;
+            enabled: root.enabled;
+            selected(value) => {
+                root.selected(value);
+            }
         }
     }
 }
@@ -130,14 +564,14 @@ export component ActionButton inherits Rectangle {
 
     height: 34px;
     border-radius: 6px;
-    border-width: root.primary ? 0px : 1px;
+    border-width: (root.primary && root.enabled) ? 0px : 1px;
     border-color: Theme.border_subtle;
     background: !root.enabled
         ? Theme.bg_elevated
         : (root.primary
             ? (touch.has-hover ? Theme.accent_hover : Theme.accent_primary)
             : (touch.has-hover ? Theme.bg_elevated : transparent));
-    opacity: root.enabled ? 1.0 : 0.55;
+    opacity: root.enabled ? 1.0 : 0.75;
 
     HorizontalLayout {
         padding-left: 14px;
@@ -148,7 +582,9 @@ export component ActionButton inherits Rectangle {
             text: root.label;
             font-size: 13px;
             font-weight: root.primary ? 600 : 500;
-            color: root.primary ? Theme.on_accent : Theme.text_primary;
+            color: !root.enabled
+                ? Theme.text_secondary
+                : (root.primary ? Theme.on_accent : Theme.text_primary);
             vertical-alignment: center;
             horizontal-alignment: center;
         }
