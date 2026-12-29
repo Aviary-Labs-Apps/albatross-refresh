@@ -4,8 +4,8 @@ import "./fonts/Fraunces-SemiBold.ttf";
 import "./fonts/Fraunces-SemiBoldItalic.ttf";
 
 import { Theme } from "./theme.slint";
-import { Card, SectionHeader, ToggleSwitch, FieldFrame, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
-import { ComboBox, Slider, ScrollView, LineEdit, TextEdit, CheckBox, Palette } from "std-widgets.slint";
+import { Card, SectionHeader, ToggleSwitch, ThemedCheckBox, ThemedSlider, FieldFrame, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
+import { ComboBox, ScrollView, LineEdit, TextEdit, Palette } from "std-widgets.slint";
 
 export { Theme }
 
@@ -342,7 +342,7 @@ export component SettingsWindow inherits Window {
                             }
                         }
 
-                        Slider {
+                        ThemedSlider {
                             minimum: 10;
                             maximum: 95;
                             step: 5;
@@ -872,7 +872,7 @@ export component SettingsWindow inherits Window {
                     VerticalLayout {
                         spacing: 2px;
 
-                        CheckBox {
+                        ThemedCheckBox {
                             text: "Include anonymous diagnostics";
                             checked <=> root.feedback-include-diagnostics;
                             enabled: !root.feedback-submitting;
