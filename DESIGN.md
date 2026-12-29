@@ -8,8 +8,8 @@ This document defines the visual design system, color palette, typography, and c
 
 | File | Background Surface | Where Used |
 |---|---|---|
-| `assets/icons/albatross-dark-square.webp` | Dark (`#0F1417`, `#161D22`, dark OS panels) | Dark mode UI header (default), dark OS tray |
-| `assets/icons/albatross-light-square.webp` | Light (`#F6F8F9`, `#FFFFFF`, light OS panels) | Light mode UI header, light OS tray |
+| `assets/icons/albatross-dark-square.webp` | Dark (`#0F1417`, `#161D22`, dark OS panels) | Dark mode About modal logo (default), dark OS tray |
+| `assets/icons/albatross-light-square.webp` | Light (`#F6F8F9`, `#FFFFFF`, light OS panels) | Light mode About modal logo, light OS tray |
 
 Do not invent, redraw, or replace these files with inline SVG paths or emoji. Always preserve aspect ratio.
 
@@ -51,7 +51,7 @@ Avoid harsh red/alarm colors for normal battery-saving transitions.
 
 | Role | Font Family | Size | Weight | Notes |
 |---|---|---|---|---|
-| **Wordmark & About Header** | `Fraunces` | `22px` | `600` (SemiBold) | Wordmark only; graceful fallback if unavailable |
+| **Wordmark & About Header** | `Fraunces` | `20px` / `30px` | `600` (SemiBold) | Bundled static TTFs (SemiBold & SemiBold Italic); About modal only |
 | **Section Headers** | System sans-serif | `12px` | `600` (SemiBold) | Uppercase, `0.06em` letter-spacing, `text_secondary` |
 | **Labels & Active Values** | System sans-serif | `14px` | `500` (Medium) | `text_primary` |
 | **Helper Text & Subtitles** | System sans-serif | `12px` | `400` (Regular) | `text_secondary` |
@@ -62,14 +62,14 @@ Avoid harsh red/alarm colors for normal battery-saving transitions.
 
 ## 4. Layout & Geometry
 
-* **Settings Window Size:** `460 × 580 px` initial (min `420 × 520 px`).
+* **Settings Window Size:** `460 × 644 px` initial (min `420 × 520 px`).
 * **Outer Padding:** `20px`.
 * **Card Gap:** `16px` vertical spacing between cards.
 * **Inner Card Padding:** `16px`.
 * **Corner Radii:**
-  * Cards: `10px`
-  * Dropdowns / Inputs: `6px`
-  * Pills / Toggles / Status badges: `999px`
+  * Cards (including the display status header card): `10px`
+  * Dropdowns / Inputs / Buttons: `6px`
+  * Toggles / Threshold readout badge: `999px`
 * **Borders:** `1px` solid `border_subtle` on cards and elevated inputs.
 
 ---

@@ -3,14 +3,19 @@
 //! The settings window is instantiated when opened and dropped
 //! immediately on close so zero rendered UI stays alive in memory.
 
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, VecModel,
+};
 
+use crate::tray::TrayIconImage;
 use crate::{SettingsWindow, Theme};
 
 /// Data needed to populate the settings window (mirrors the
 /// properties of `SettingsWindow`).
 pub struct SettingsData {
-    pub status_line: String,
+    pub status_hz: String,
+    pub status_power: String,
     pub status_kind: i32,
     pub display_names: Vec<String>,
     pub selected_display: String,
@@ -42,6 +47,8 @@ pub struct SettingsCallbacks {
     pub on_feedback_submit: Box<dyn Fn(String, String, String, bool)>,
     pub on_feedback_open_url: Box<dyn Fn(String)>,
     pub on_feedback_closed: Box<dyn Fn()>,
+    pub on_about_opened: Box<dyn Fn()>,
+    pub on_about_open_link: Box<dyn Fn(String)>,
     pub on_close: Box<dyn Fn()>,
 }
 
@@ -55,7 +62,8 @@ fn string_model(values: &[String]) -> ModelRc<SharedString> {
 
 fn apply_data_to_window(window: &SettingsWindow, data: &SettingsData) {
     window.global::<Theme>().set_is_dark(data.is_dark);
-    window.set_status_line(SharedString::from(data.status_line.as_str()));
+    window.set_status_hz(SharedString::from(data.status_hz.as_str()));
+    window.set_status_power(SharedString::from(data.status_power.as_str()));
     window.set_status_kind(data.status_kind);
     window.set_display_names(string_model(&data.display_names));
     window.set_selected_display(SharedString::from(data.selected_display.as_str()));
@@ -139,6 +147,12 @@ impl SettingsWindowHandle {
         window.on_feedback_closed(move || {
             (callbacks.on_feedback_closed)();
         });
+        window.on_about_opened(move || {
+            (callbacks.on_about_opened)();
+        });
+        window.on_about_open_link(move |target| {
+            (callbacks.on_about_open_link)(target.to_string());
+        });
 
         let on_close = callbacks.on_close;
         window.window().on_close_requested(move || {
@@ -165,10 +179,11 @@ impl SettingsWindowHandle {
         }
     }
 
-    /// Update only the status readout badge if the window is open.
-    pub fn update_status(&self, status_line: &str, status_kind: i32) {
+    /// Update only the status readout if the window is open.
+    pub fn update_status(&self, status_hz: &str, status_power: &str, status_kind: i32) {
         if let Some(window) = &self.window {
-            window.set_status_line(SharedString::from(status_line));
+            window.set_status_hz(SharedString::from(status_hz));
+            window.set_status_power(SharedString::from(status_power));
             window.set_status_kind(status_kind);
         }
     }
@@ -208,6 +223,32 @@ impl SettingsWindowHandle {
             window.set_feedback_submitting(false);
             window.set_feedback_error(SharedString::from(""));
             window.set_feedback_issue_url(SharedString::from(issue_url));
+        }
+    }
+
+    /// Return whether the About modal is currently open.
+    pub fn is_about_open(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(SettingsWindow::get_about_open)
+    }
+
+    /// Update the logo image displayed inside the About modal.
+    pub fn set_about_logo(&self, logo: &TrayIconImage) {
+        if let Some(window) = &self.window {
+            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &logo.rgba,
+                logo.width,
+                logo.height,
+            );
+            window.set_about_logo(Image::from_rgba8(buffer));
+        }
+    }
+
+    /// Update the inline error message inside the About modal.
+    pub fn set_about_error(&self, message: &str) {
+        if let Some(window) = &self.window {
+            window.set_about_error(SharedString::from(message));
         }
     }
 }
