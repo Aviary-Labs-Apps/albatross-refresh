@@ -64,10 +64,38 @@ pub struct TrayIconImage {
 }
 
 const TRAY_ICON_SIZE: u32 = 32;
+// 2x resolution for the 80x80 logical logo in the About modal.
+const ABOUT_LOGO_SIZE: u32 = 160;
 const SUPERSAMPLE: u32 = 4;
 // Ignore stray near-invisible edge pixels (alpha 1..7) when trimming
 // transparent padding around the brand assets.
 const ALPHA_TRIM_THRESHOLD: u8 = 8;
+
+/// Find the tight bounding box of pixels with alpha >= `ALPHA_TRIM_THRESHOLD`.
+fn trim_transparent_bounds(img: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    let mut found = false;
+
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if pixel[3] >= ALPHA_TRIM_THRESHOLD {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            found = true;
+        }
+    }
+
+    found.then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+}
 
 /// Bilinearly sample `img` in premultiplied RGBA space to avoid dark fringes
 /// around transparent edges.
@@ -114,33 +142,17 @@ fn sample_premultiplied_bilinear(img: &image::RgbaImage, x: f64, y: f64) -> [f64
 /// `size` pixels using 4x4 supersampled premultiplied-alpha resampling,
 /// preserving aspect ratio with zero margin on the limiting axis.
 fn render_tray_icon(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 || size == 0 {
+    if size == 0 {
+        return image::RgbaImage::new(0, 0);
+    }
+    let Some((min_x, min_y, trim_w_u32, trim_h_u32)) = trim_transparent_bounds(img) else {
         return image::RgbaImage::new(size, size);
-    }
+    };
 
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0;
-    let mut max_y = 0;
-    let mut found = false;
-
-    for (x, y, pixel) in img.enumerate_pixels() {
-        if pixel[3] >= ALPHA_TRIM_THRESHOLD {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-            found = true;
-        }
-    }
-
-    if !found {
-        return image::RgbaImage::new(size, size);
-    }
-
-    let trim_w = (max_x - min_x + 1) as f64;
-    let trim_h = (max_y - min_y + 1) as f64;
+    let max_x = min_x + trim_w_u32 - 1;
+    let max_y = min_y + trim_h_u32 - 1;
+    let trim_w = trim_w_u32 as f64;
+    let trim_h = trim_h_u32 as f64;
     let trim_cx = (min_x as f64 + max_x as f64) * 0.5;
     let trim_cy = (min_y as f64 + max_y as f64) * 0.5;
     let inv_scale = trim_w.max(trim_h) / size as f64;
@@ -186,9 +198,74 @@ fn render_tray_icon(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
     canvas
 }
 
-/// Decode the embedded dark or light WebP logo, trim transparent padding,
-/// and fit it to a 32x32 RGBA canvas.
-pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
+/// Trim transparent padding and resize the logo cleanly into a square
+/// canvas of `size` pixels using premultiplied-alpha Lanczos3 resampling.
+fn render_about_logo(img: &image::RgbaImage, size: u32) -> image::RgbaImage {
+    if size == 0 {
+        return image::RgbaImage::new(0, 0);
+    }
+    let Some((min_x, min_y, trim_w, trim_h)) = trim_transparent_bounds(img) else {
+        return image::RgbaImage::new(size, size);
+    };
+
+    let mut premul = image::Rgba32FImage::new(trim_w, trim_h);
+    for y in 0..trim_h {
+        for x in 0..trim_w {
+            let p = img.get_pixel(min_x + x, min_y + y);
+            let a = f32::from(p[3]) / 255.0;
+            premul.put_pixel(
+                x,
+                y,
+                image::Rgba([
+                    f32::from(p[0]) / 255.0 * a,
+                    f32::from(p[1]) / 255.0 * a,
+                    f32::from(p[2]) / 255.0 * a,
+                    a,
+                ]),
+            );
+        }
+    }
+
+    let (dst_w, dst_h) = if trim_w >= trim_h {
+        let h = ((u64::from(size) * u64::from(trim_h) + u64::from(trim_w) / 2) / u64::from(trim_w))
+            .clamp(1, u64::from(size)) as u32;
+        (size, h)
+    } else {
+        let w = ((u64::from(size) * u64::from(trim_w) + u64::from(trim_h) / 2) / u64::from(trim_h))
+            .clamp(1, u64::from(size)) as u32;
+        (w, size)
+    };
+
+    let resized =
+        image::imageops::resize(&premul, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+    let mut canvas = image::RgbaImage::new(size, size);
+    let offset_x = (size - dst_w) / 2;
+    let offset_y = (size - dst_h) / 2;
+    for y in 0..dst_h {
+        for x in 0..dst_w {
+            let p = resized.get_pixel(x, y);
+            let a = p[3].clamp(0.0, 1.0);
+            if a > 0.0 {
+                let r = (p[0] / a).clamp(0.0, 1.0);
+                let g = (p[1] / a).clamp(0.0, 1.0);
+                let b = (p[2] / a).clamp(0.0, 1.0);
+                canvas.put_pixel(
+                    offset_x + x,
+                    offset_y + y,
+                    image::Rgba([
+                        (r * 255.0).round() as u8,
+                        (g * 255.0).round() as u8,
+                        (b * 255.0).round() as u8,
+                        (a * 255.0).round() as u8,
+                    ]),
+                );
+            }
+        }
+    }
+    canvas
+}
+
+fn decode_theme_logo(dark: bool) -> Result<image::RgbaImage, String> {
     let (label, bytes) = if dark {
         (
             "albatross-dark-square.webp",
@@ -202,7 +279,27 @@ pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
     };
     let img =
         image::load_from_memory(bytes).map_err(|err| format!("failed to decode {label}: {err}"))?;
-    let rgba = render_tray_icon(&img.into_rgba8(), TRAY_ICON_SIZE);
+    Ok(img.into_rgba8())
+}
+
+/// Decode the embedded dark or light WebP logo, trim transparent padding,
+/// and fit it to a 32x32 RGBA canvas.
+pub fn load_tray_icon_for_theme(dark: bool) -> Result<TrayIconImage, String> {
+    let img = decode_theme_logo(dark)?;
+    let rgba = render_tray_icon(&img, TRAY_ICON_SIZE);
+    let (width, height) = rgba.dimensions();
+    Ok(TrayIconImage {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Decode the embedded dark or light WebP logo, trim transparent padding,
+/// and fit it to a 160x160 RGBA canvas for the About modal.
+pub fn load_about_logo_for_theme(dark: bool) -> Result<TrayIconImage, String> {
+    let img = decode_theme_logo(dark)?;
+    let rgba = render_about_logo(&img, ABOUT_LOGO_SIZE);
     let (width, height) = rgba.dimensions();
     Ok(TrayIconImage {
         rgba: rgba.into_raw(),
@@ -415,5 +512,28 @@ mod tests {
         assert!(fitted.get_pixel(31, 16)[3] > 0);
         assert_eq!(fitted.get_pixel(16, 0)[3], 0);
         assert_eq!(fitted.get_pixel(16, 31)[3], 0);
+    }
+
+    #[test]
+    fn load_about_logo_decodes_both_theme_variants_at_160px() {
+        for dark in [true, false] {
+            let logo = load_about_logo_for_theme(dark).expect("decode about logo");
+            assert_eq!(logo.width, ABOUT_LOGO_SIZE);
+            assert_eq!(logo.height, ABOUT_LOGO_SIZE);
+            assert_eq!(logo.rgba.len(), (logo.width * logo.height * 4) as usize);
+
+            let has_alpha_at_col = |x: usize| {
+                (0..logo.height as usize)
+                    .any(|y| logo.rgba[(y * logo.width as usize + x) * 4 + 3] > 0)
+            };
+            assert!(
+                has_alpha_at_col(0),
+                "expected about logo to touch left edge (dark={dark})"
+            );
+            assert!(
+                has_alpha_at_col((logo.width - 1) as usize),
+                "expected about logo to touch right edge (dark={dark})"
+            );
+        }
     }
 }

@@ -30,11 +30,15 @@ use crate::ui::{SettingsCallbacks, SettingsData, SettingsWindowHandle};
 const DEFAULT_THRESHOLD_PERCENT: u8 = 80;
 const MIN_THRESHOLD_PERCENT: u8 = 10;
 const MAX_THRESHOLD_PERCENT: u8 = 95;
+pub const REPO_URL: &str = "https://github.com/Aviary-Labs-Apps/albatross-refresh";
+pub const ORG_URL: &str = "https://github.com/Aviary-Labs-Apps";
 
 /// Snapshot of runtime status sent from the daemon thread to the UI/tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub status_line: String,
+    pub status_hz: String,
+    pub status_power: String,
     pub status_kind: i32,
     pub applied_hz: Option<RefreshRateHz>,
 }
@@ -58,6 +62,8 @@ enum DaemonMessage {
 pub struct RuntimeState {
     pub paused: bool,
     pub status_line: String,
+    pub status_hz: String,
+    pub status_power: String,
     pub status_kind: i32,
     pub applied_hz: Option<RefreshRateHz>,
 }
@@ -348,14 +354,20 @@ impl Daemon {
     fn publish_status(&self, on_status: &impl Fn(StatusSnapshot)) {
         let rule = self.rule_for_active();
         let status_line = format_status_line(self.last_power.as_ref(), self.applied_hz);
+        let (status_hz, status_power) =
+            format_status_parts(self.last_power.as_ref(), self.applied_hz);
         let status_kind = compute_status_kind(self.last_power.as_ref(), &rule, self.current_tier);
         let snapshot = {
             let mut guard = lock_state(&self.state);
             guard.status_line = status_line.clone();
+            guard.status_hz = status_hz.clone();
+            guard.status_power = status_power.clone();
             guard.status_kind = status_kind;
             guard.applied_hz = self.applied_hz;
             StatusSnapshot {
                 status_line,
+                status_hz,
+                status_power,
                 status_kind,
                 applied_hz: self.applied_hz,
             }
@@ -448,7 +460,7 @@ pub fn compute_status_kind(
     }
 }
 
-/// Format the status readout for the tray menu and settings header.
+/// Format the status readout for the tray menu.
 pub fn format_status_line(power: Option<&PowerState>, hz: Option<RefreshRateHz>) -> String {
     let Some(hz) = hz else {
         return "unknown".to_string();
@@ -463,6 +475,36 @@ pub fn format_status_line(power: Option<&PowerState>, hz: Option<RefreshRateHz>)
             format!("{} Hz · Battery {}%", hz.0, percent)
         }
         None => format!("{} Hz · AC", hz.0),
+    }
+}
+
+/// Format separate refresh-rate and power-state strings for the settings
+/// window status header.
+pub fn format_status_parts(
+    power: Option<&PowerState>,
+    hz: Option<RefreshRateHz>,
+) -> (String, String) {
+    let hz_label = match hz {
+        Some(rate) => format!("{} Hz", rate.0),
+        None => "Unknown".to_string(),
+    };
+    let power_label = match power {
+        Some(power) if power.ac_connected => "Plugged in (AC)".to_string(),
+        Some(power) => match power.battery_percent {
+            Some(percent) => format!("On battery · {percent}%"),
+            None => "On battery".to_string(),
+        },
+        None => "Detecting power state".to_string(),
+    };
+    (hz_label, power_label)
+}
+
+/// Resolve an About modal link identifier strictly to its allowlisted URL.
+pub fn resolve_about_url(target: &str) -> Option<&'static str> {
+    match target {
+        "repo" => Some(REPO_URL),
+        "org" => Some(ORG_URL),
+        _ => None,
     }
 }
 
@@ -656,10 +698,15 @@ impl AppController {
                 .clamp(MIN_THRESHOLD_PERCENT, MAX_THRESHOLD_PERCENT)
         };
         SettingsData {
-            status_line: if runtime.status_line.is_empty() {
-                "unknown".to_string()
+            status_hz: if runtime.status_hz.is_empty() {
+                "Unknown".to_string()
             } else {
-                runtime.status_line
+                runtime.status_hz
+            },
+            status_power: if runtime.status_power.is_empty() {
+                "Detecting power state".to_string()
+            } else {
+                runtime.status_power
             },
             status_kind: runtime.status_kind,
             display_names,
@@ -731,8 +778,25 @@ impl AppController {
 
     fn handle_status_snapshot(&self, snapshot: StatusSnapshot) {
         self.tray.set_status(&snapshot.status_line);
-        self.settings_ui
-            .update_status(&snapshot.status_line, snapshot.status_kind);
+        self.settings_ui.update_status(
+            &snapshot.status_hz,
+            &snapshot.status_power,
+            snapshot.status_kind,
+        );
+    }
+
+    fn refresh_about_logo(&self) {
+        let is_dark = effective_is_dark(self.config.theme, self.os_dark);
+        match tray::load_about_logo_for_theme(is_dark) {
+            Ok(logo) => {
+                self.settings_ui.set_about_logo(&logo);
+                self.settings_ui.set_about_error("");
+            }
+            Err(err) => {
+                eprintln!("albatross: failed to load about logo: {err}");
+                self.settings_ui.set_about_error(&err);
+            }
+        }
     }
 
     fn handle_os_theme_change(&mut self, dark: bool) {
@@ -740,6 +804,9 @@ impl AppController {
         self.tray.set_icon_dark(dark);
         if self.config.theme == ThemePreference::System {
             self.settings_ui.set_theme_dark(dark, "System");
+            if self.settings_ui.is_about_open() {
+                self.refresh_about_logo();
+            }
         }
     }
 
@@ -844,6 +911,9 @@ fn build_settings_callbacks() -> SettingsCallbacks {
                 let is_dark = effective_is_dark(pref, ctrl.os_dark);
                 ctrl.settings_ui
                     .set_theme_dark(is_dark, theme_mode_label(pref));
+                if ctrl.settings_ui.is_about_open() {
+                    ctrl.refresh_about_logo();
+                }
                 ctrl.save_and_notify();
             });
         }),
@@ -916,6 +986,26 @@ fn build_settings_callbacks() -> SettingsCallbacks {
                 ctrl.settings_ui.set_feedback_submitting(false);
             });
         }),
+        on_about_opened: Box::new(|| {
+            with_controller(|ctrl| {
+                ctrl.refresh_about_logo();
+            });
+        }),
+        on_about_open_link: Box::new(|target| {
+            let Some(url) = resolve_about_url(&target) else {
+                with_controller(|ctrl| {
+                    ctrl.settings_ui
+                        .set_about_error("Refusing to open unexpected URL.");
+                });
+                return;
+            };
+            if let Err(err) = webbrowser::open(url) {
+                with_controller(|ctrl| {
+                    ctrl.settings_ui
+                        .set_about_error(&format!("Could not open browser: {err}"));
+                });
+            }
+        }),
         on_close: Box::new(|| {
             // Defer dropping the SettingsWindow until control returns
             // to the event loop so its HWND is destroyed cleanly.
@@ -964,9 +1054,12 @@ pub fn start(show_settings_on_start: bool) -> Result<(), String> {
 
     let initial_hz = active_display.map(|d| d.current_mode.refresh_rate);
     let initial_status = format_status_line(None, initial_hz);
+    let (initial_status_hz, initial_status_power) = format_status_parts(None, initial_hz);
     let runtime_state = Arc::new(Mutex::new(RuntimeState {
         paused: false,
         status_line: initial_status.clone(),
+        status_hz: initial_status_hz,
+        status_power: initial_status_power,
         status_kind: 0,
         applied_hz: initial_hz,
     }));
@@ -1147,6 +1240,41 @@ mod tests {
             "60 Hz · Battery 64%"
         );
         assert_eq!(format_status_line(None, None), "unknown");
+    }
+
+    #[test]
+    fn format_status_parts_splits_hz_and_power_state() {
+        let ac = power(true, None);
+        assert_eq!(
+            format_status_parts(Some(&ac), Some(RefreshRateHz(165))),
+            ("165 Hz".to_string(), "Plugged in (AC)".to_string())
+        );
+        let dc = power(false, Some(64));
+        assert_eq!(
+            format_status_parts(Some(&dc), Some(RefreshRateHz(60))),
+            ("60 Hz".to_string(), "On battery · 64%".to_string())
+        );
+        let dc_no_pct = power(false, None);
+        assert_eq!(
+            format_status_parts(Some(&dc_no_pct), Some(RefreshRateHz(60))),
+            ("60 Hz".to_string(), "On battery".to_string())
+        );
+        assert_eq!(
+            format_status_parts(None, Some(RefreshRateHz(120))),
+            ("120 Hz".to_string(), "Detecting power state".to_string())
+        );
+        assert_eq!(
+            format_status_parts(None, None),
+            ("Unknown".to_string(), "Detecting power state".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_about_url_allowlists_repo_and_org() {
+        assert_eq!(resolve_about_url("repo"), Some(REPO_URL));
+        assert_eq!(resolve_about_url("org"), Some(ORG_URL));
+        assert_eq!(resolve_about_url("https://evil.example.com"), None);
+        assert_eq!(resolve_about_url(""), None);
     }
 
     #[test]

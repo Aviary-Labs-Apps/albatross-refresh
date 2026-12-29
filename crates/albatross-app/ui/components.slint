@@ -39,31 +39,6 @@ export component ToggleSwitch {
     }
 }
 
-// StatusBadge: a pill displaying status text over a semantic background.
-export component StatusBadge inherits Rectangle {
-    in property <string> text: "";
-    in property <color> text-color: Theme.on_accent;
-    background: Theme.accent_primary;
-    border-radius: 999px;
-    vertical-stretch: 0;
-
-    HorizontalLayout {
-        padding-left: 10px;
-        padding-right: 10px;
-        padding-top: 4px;
-        padding-bottom: 4px;
-        alignment: center;
-
-        Text {
-            text: root.text;
-            font-size: 12px;
-            font-weight: 600;
-            color: root.text-color;
-            vertical-alignment: center;
-        }
-    }
-}
-
 // HzSelect: a ComboBox whose model is a list of refresh-rate strings.
 export component HzSelect {
     in property <[string]> model: [];

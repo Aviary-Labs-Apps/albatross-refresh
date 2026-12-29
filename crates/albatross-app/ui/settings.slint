@@ -1,7 +1,10 @@
 // Main settings window (task 06).
 
+import "./fonts/Fraunces-SemiBold.ttf";
+import "./fonts/Fraunces-SemiBoldItalic.ttf";
+
 import { Theme } from "./theme.slint";
-import { Card, SectionHeader, ToggleSwitch, StatusBadge, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
+import { Card, SectionHeader, ToggleSwitch, HzSelect, SegmentedOption, LinkText, ActionButton } from "./components.slint";
 import { ComboBox, Slider, ScrollView, LineEdit, TextEdit, CheckBox } from "std-widgets.slint";
 
 export { Theme }
@@ -9,7 +12,7 @@ export { Theme }
 // Inputs and callbacks wired from Rust.
 export component SettingsWindow inherits Window {
     preferred-width: 460px;
-    preferred-height: 616px;
+    preferred-height: 644px;
     min-width: 420px;
     min-height: 520px;
     title: "Albatross Refresh Control";
@@ -17,7 +20,8 @@ export component SettingsWindow inherits Window {
     background: Theme.bg_canvas;
 
     // Inputs and two-way state.
-    in property <string> status-line: "unknown";
+    in property <string> status-hz: "Unknown";
+    in property <string> status-power: "Detecting power state";
     // 0 = High / AC (accent_primary), 1 = Eco / Battery (status_eco), 2 = Threshold armed (status_threshold).
     in property <int> status-kind: 0;
     in property <[string]> display-names: [];
@@ -44,6 +48,11 @@ export component SettingsWindow inherits Window {
     in-out property <string> feedback-error: "";
     in-out property <string> feedback-issue-url: "";
 
+    // About modal state.
+    in-out property <bool> about-open: false;
+    in property <image> about-logo;
+    in-out property <string> about-error: "";
+
     // Callbacks handled by Rust.
     callback display-selected(string);
     callback display-enabled-toggled(bool);
@@ -57,6 +66,19 @@ export component SettingsWindow inherits Window {
     callback feedback-submit(string, string, string, bool);
     callback feedback-open-url(string);
     callback feedback-closed();
+    callback about-opened();
+    callback about-open-link(string);
+
+    function open-about() {
+        root.about-error = "";
+        root.about-open = true;
+        root.about-opened();
+    }
+
+    function close-about() {
+        root.about-open = false;
+        root.about-error = "";
+    }
 
     function open-feedback(kind: string, include-diag: bool) {
         root.feedback-kind = kind;
@@ -84,57 +106,52 @@ export component SettingsWindow inherits Window {
             spacing: 16px;
             alignment: start;
 
-            // Header bar.
-            header := HorizontalLayout {
-                spacing: 10px;
-                alignment: space-between;
-
+            // Current display status header.
+            Card {
                 HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
+                    padding: 16px;
+                    spacing: 12px;
 
-                    VerticalLayout {
-                        alignment: center;
-
-                        Image {
-                            // Use pre-scaled 2x (88x88) trimmed header assets so GPU
-                            // bilinear filtering stays within 1x-2x across common DPIs.
-                            source: Theme.is_dark
-                                ? @image-url("../../../assets/packaging/header-dark.png")
-                                : @image-url("../../../assets/packaging/header-light.png");
-                            image-fit: contain;
-                            width: 44px;
-                            height: 44px;
-                        }
+                    Rectangle {
+                        width: 4px;
+                        border-radius: 2px;
+                        background: root.status-kind == 1
+                            ? Theme.status_eco
+                            : (root.status-kind == 2 ? Theme.status_threshold : Theme.accent_primary);
                     }
 
                     VerticalLayout {
-                        spacing: 0px;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
                         alignment: center;
 
-                        Text {
-                            text: "Albatross";
-                            font-family: "Fraunces";
-                            font-size: 20px;
-                            font-weight: 600;
-                            color: Theme.text_primary;
+                        SectionHeader {
+                            label: "DISPLAY STATUS";
                         }
 
-                        Text {
-                            text: "Refresh Control";
-                            font-family: "Segoe UI Variable";
-                            font-size: 11px;
-                            color: Theme.text_secondary;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: space-between;
+
+                            Text {
+                                text: root.status-hz;
+                                font-size: 20px;
+                                font-weight: 600;
+                                color: Theme.text_primary;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: root.status-power;
+                                font-size: 13px;
+                                font-weight: 500;
+                                color: root.status-kind == 1
+                                    ? Theme.status_eco
+                                    : (root.status-kind == 2 ? Theme.status_threshold : Theme.text_secondary);
+                                vertical-alignment: center;
+                            }
                         }
                     }
-                }
-
-                StatusBadge {
-                    text: root.status-line;
-                    background: root.status-kind == 1
-                        ? Theme.status_eco
-                        : (root.status-kind == 2 ? Theme.status_threshold : Theme.accent_primary);
-                    text-color: Theme.on_accent;
                 }
             }
 
@@ -423,16 +440,187 @@ export component SettingsWindow inherits Window {
                 }
             }
 
-            // Footer: bug reports, feature requests, and general feedback.
+            // Footer: about modal and feedback links.
             HorizontalLayout {
                 alignment: center;
+                spacing: 10px;
                 padding-top: 2px;
                 padding-bottom: 4px;
+
+                LinkText {
+                    text: "About";
+                    clicked => {
+                        root.open-about();
+                    }
+                }
+
+                Text {
+                    text: "·";
+                    font-size: 12px;
+                    color: Theme.text_secondary;
+                    vertical-alignment: center;
+                }
 
                 LinkText {
                     text: "Report a bug, request a feature, or share feedback";
                     clicked => {
                         root.open-feedback("Bug", true);
+                    }
+                }
+            }
+        }
+    }
+
+    // In-window modal overlay for About.
+    if root.about-open : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: #00000099;
+
+        // Clicking the backdrop closes the modal.
+        TouchArea {
+            clicked => {
+                root.close-about();
+            }
+        }
+
+        about-modal := Card {
+            width: Math.min(root.width - 32px, 340px);
+            height: about-layout.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: Math.max(12px, (root.height - self.height) / 2);
+
+            // Prevent clicks inside the card from dismissing the modal.
+            TouchArea {}
+
+            about-layout := VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 28px;
+                padding-bottom: 24px;
+                spacing: 16px;
+
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        Image {
+                            source: root.about-logo;
+                            image-fit: contain;
+                            width: 80px;
+                            height: 80px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 0px;
+                        alignment: center;
+
+                        Text {
+                            text: "albatross";
+                            font-family: "Fraunces";
+                            font-size: 30px;
+                            font-weight: 600;
+                            font-italic: true;
+                            color: Theme.text_primary;
+                            horizontal-alignment: center;
+                        }
+
+                        Text {
+                            text: "Refresh Control";
+                            font-family: "Fraunces";
+                            font-size: 20px;
+                            font-weight: 600;
+                            font-italic: false;
+                            color: Theme.text_primary;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border_subtle;
+                }
+
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: center;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        LinkText {
+                            text: "Albatross on GitHub";
+                            font-size: 13px;
+                            base-color: Theme.accent_primary;
+                            clicked => {
+                                root.about-open-link("repo");
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        LinkText {
+                            text: "Aviary Labs on GitHub";
+                            font-size: 13px;
+                            base-color: Theme.accent_primary;
+                            clicked => {
+                                root.about-open-link("org");
+                            }
+                        }
+                    }
+                }
+
+                if root.about-error != "" : Rectangle {
+                    background: Theme.bg_elevated;
+                    border-width: 1px;
+                    border-color: Theme.status_threshold;
+                    border-radius: 6px;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
+
+                        Text {
+                            text: root.about-error;
+                            font-size: 12px;
+                            color: Theme.status_threshold;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                x: parent.width - self.width - 12px;
+                y: 12px;
+                width: 26px;
+                height: 26px;
+                border-radius: 6px;
+                background: about-close-touch.has-hover ? Theme.bg_elevated : transparent;
+
+                Text {
+                    text: "×";
+                    font-size: 16px;
+                    color: Theme.text_secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                about-close-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.close-about();
                     }
                 }
             }
