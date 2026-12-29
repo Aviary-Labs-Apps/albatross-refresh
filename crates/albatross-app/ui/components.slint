@@ -39,6 +39,19 @@ export component ToggleSwitch {
     }
 }
 
+// FieldFrame: crisp theme-aware outer border and surface contrast for std-widgets inputs.
+export component FieldFrame inherits Rectangle {
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.border_subtle;
+    background: Theme.bg_canvas;
+
+    HorizontalLayout {
+        padding: 1px;
+        @children
+    }
+}
+
 // HzSelect: a ComboBox whose model is a list of refresh-rate strings.
 export component HzSelect {
     in property <[string]> model: [];
@@ -46,13 +59,17 @@ export component HzSelect {
     in property <bool> enabled: true;
     callback selected(string);
 
-    ComboBox {
+    FieldFrame {
         width: 100%;
-        model: root.model;
-        current-value <=> root.current-value;
-        enabled: root.enabled;
-        selected(value) => {
-            root.selected(value);
+
+        ComboBox {
+            horizontal-stretch: 1;
+            model: root.model;
+            current-value <=> root.current-value;
+            enabled: root.enabled;
+            selected(value) => {
+                root.selected(value);
+            }
         }
     }
 }
@@ -130,14 +147,14 @@ export component ActionButton inherits Rectangle {
 
     height: 34px;
     border-radius: 6px;
-    border-width: root.primary ? 0px : 1px;
+    border-width: (root.primary && root.enabled) ? 0px : 1px;
     border-color: Theme.border_subtle;
     background: !root.enabled
         ? Theme.bg_elevated
         : (root.primary
             ? (touch.has-hover ? Theme.accent_hover : Theme.accent_primary)
             : (touch.has-hover ? Theme.bg_elevated : transparent));
-    opacity: root.enabled ? 1.0 : 0.55;
+    opacity: root.enabled ? 1.0 : 0.75;
 
     HorizontalLayout {
         padding-left: 14px;
@@ -148,7 +165,9 @@ export component ActionButton inherits Rectangle {
             text: root.label;
             font-size: 13px;
             font-weight: root.primary ? 600 : 500;
-            color: root.primary ? Theme.on_accent : Theme.text_primary;
+            color: !root.enabled
+                ? Theme.text_secondary
+                : (root.primary ? Theme.on_accent : Theme.text_primary);
             vertical-alignment: center;
             horizontal-alignment: center;
         }

@@ -9,7 +9,7 @@ use slint::{
 };
 
 use crate::tray::TrayIconImage;
-use crate::{SettingsWindow, Theme};
+use crate::SettingsWindow;
 
 /// Data needed to populate the settings window (mirrors the
 /// properties of `SettingsWindow`).
@@ -61,7 +61,7 @@ fn string_model(values: &[String]) -> ModelRc<SharedString> {
 }
 
 fn apply_data_to_window(window: &SettingsWindow, data: &SettingsData) {
-    window.global::<Theme>().set_is_dark(data.is_dark);
+    window.invoke_apply_theme(data.is_dark);
     window.set_status_hz(SharedString::from(data.status_hz.as_str()));
     window.set_status_power(SharedString::from(data.status_power.as_str()));
     window.set_status_kind(data.status_kind);
@@ -191,7 +191,7 @@ impl SettingsWindowHandle {
     /// Update the live theme tokens without recreating the window.
     pub fn set_theme_dark(&self, is_dark: bool, theme_mode: &str) {
         if let Some(window) = &self.window {
-            window.global::<Theme>().set_is_dark(is_dark);
+            window.invoke_apply_theme(is_dark);
             window.set_theme_mode(SharedString::from(theme_mode));
         }
     }
